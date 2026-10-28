@@ -9,6 +9,16 @@ import static org.junit.Assert.assertNull;
 
 public class DependencyManagerVersioningTest {
     @Test
+    public void codexRegistryMetadataRetainsPrereleasesAndTheStableLatestTag() throws Exception {
+        String payload = "{\"versions\":[\"0.162.0\",\"0.163.0-alpha.2\",\"0.163.0-alpha.2-win32-x64\"],\"dist-tags.latest\":\"0.162.0\"}";
+        var result = DependencyManager.parseVersionInfo(payload, true);
+        assertEquals(List.of("0.163.0-alpha.2", "0.162.0"), result.versions());
+        assertEquals("0.162.0", result.latestVersion());
+        assertNull(result.error());
+        assertEquals(List.of("0.162.0"), DependencyManager.parseVersionInfo(payload).versions());
+    }
+
+    @Test
     public void codexVersionChoicesKeepOnlyRecentStableAndPrereleaseVersions() {
         List<String> versions = new java.util.ArrayList<>();
         for (int i = 0; i < 25; i++) versions.add("1.0." + i);

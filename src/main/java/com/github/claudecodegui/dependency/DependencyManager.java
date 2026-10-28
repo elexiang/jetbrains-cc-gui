@@ -6,6 +6,7 @@ import com.github.claudecodegui.bridge.EnvironmentConfigurator;
 import com.github.claudecodegui.bridge.NodeDetector;
 import com.github.claudecodegui.model.NodeDetectionResult;
 import com.github.claudecodegui.util.PlatformUtils;
+import com.github.claudecodegui.util.WslPathUtil;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonObject;
@@ -16,6 +17,8 @@ import java.io.BufferedReader;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.io.InputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.Reader;
 import java.io.Writer;
 import java.nio.charset.StandardCharsets;
@@ -29,6 +32,7 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -43,6 +47,16 @@ public class DependencyManager {
     private static final String DEPS_DIR_NAME = "dependencies";
     private static final String MANIFEST_FILE = "manifest.json";
     private static final String INSTALLED_MARKER = ".installed";
+    // Every chat window installs into the same dependencies directory, so installs of one SDK
+    // (e.g. the chat's update button and the Dependencies page) run one after another.
+    private static final Map<SdkDefinition, ReentrantLock> INSTALL_LOCKS = new ConcurrentHashMap<>();
+    /** Deadline for one npm install attempt; the process tree is killed when it passes. */
+    private static final long INSTALL_ATTEMPT_TIMEOUT_MILLIS = TimeUnit.MINUTES.toMillis(3);
+    /**
+     * Longer than the worst case of a running install (about 17 min: three 3-minute attempts plus
+     * bounded cache repair before and between them), so a waiter only gives up on a stuck one.
+     */
+    private static final long INSTALL_LOCK_WAIT_MILLIS = TimeUnit.MINUTES.toMillis(20);
 
     private final Gson gson;
     private final NodeDetector nodeDetector;
@@ -217,54 +231,86 @@ public class DependencyManager {
             String nodePath = nodeDetector.findNodeExecutable();
             String npmPath = getNpmPath(nodePath);
 
-            ProcessBuilder pb = new ProcessBuilder(buildNpmCommand(
-                    nodePath, npmPath, "view", sdk.getNpmPackage(), "dist-tags.latest"));
-            configureProcessEnvironment(pb);
-
-            Process process = pb.start();
-            String output = readProcessOutput(process, 30, null);
-
-            if (process.exitValue() == 0) {
-                return normalizeRequestedVersion(output.trim());
-            }
+            return normalizeRequestedVersion(queryRegistry(nodePath, npmPath, "view", sdk.getNpmPackage(), "dist-tags.latest").trim());
         } catch (Exception e) {
             LOG.warn("[DependencyManager] Failed to get latest version: " + e.getMessage());
-        }
-
-        List<String> fallbackVersions = sdk.getFallbackVersions();
-        if (!fallbackVersions.isEmpty()) {
-            return fallbackVersions.get(0);
         }
 
         return null;
     }
 
     public List<String> getAvailableVersions(String sdkId) {
+        return getVersionInfo(sdkId).versions();
+    }
+
+    public record VersionQueryResult(List<String> versions, String latestVersion, String error) { }
+
+    /** Fetches the list and latest tag together, without presenting bundled recommendations as remote versions. */
+    public VersionQueryResult getVersionInfo(String sdkId) {
         SdkDefinition sdk = SdkDefinition.fromId(sdkId);
         if (sdk == null) {
-            return Collections.emptyList();
+            return new VersionQueryResult(List.of(), null, "UNKNOWN_SDK");
         }
-
         try {
             String nodePath = nodeDetector.findNodeExecutable();
             String npmPath = getNpmPath(nodePath);
-
-            ProcessBuilder pb = new ProcessBuilder(buildNpmCommand(
-                    nodePath, npmPath, "view", sdk.getNpmPackage(), "versions", "--json"));
-            configureProcessEnvironment(pb);
-
-            Process process = pb.start();
-            String output = readProcessOutput(process, 30, null);
-
-            if (process.exitValue() != 0) {
-                return Collections.emptyList();
-            }
-
-            List<String> versions = parseVersionList(output, sdk == SdkDefinition.CODEX_CLI);
-            return sdk == SdkDefinition.CODEX_CLI ? recentCodexVersions(versions) : versions;
+            return parseVersionInfo(queryRegistry(nodePath, npmPath, "view", sdk.getNpmPackage(), "versions", "dist-tags.latest", "--json"), sdk == SdkDefinition.CODEX_CLI);
         } catch (Exception e) {
-            LOG.warn("[DependencyManager] Failed to get available versions: " + e.getMessage());
-            return Collections.emptyList();
+            String code = e.getMessage();
+            if (code == null || !code.matches("NPM_QUERY_(?:TIMEOUT|INVALID_RESPONSE|EXIT_[0-9]+(?:: [A-Z0-9_]+)?)")) {
+                code = "NPM_QUERY_FAILED";
+            }
+            LOG.warn("[DependencyManager] Failed to get available versions: " + code);
+            return new VersionQueryResult(List.of(), null, code);
+        }
+    }
+
+    static VersionQueryResult parseVersionInfo(String output) throws IOException {
+        return parseVersionInfo(output, false);
+    }
+
+    static VersionQueryResult parseVersionInfo(String output, boolean codexCli) throws IOException {
+        try {
+            JsonObject metadata = JsonParser.parseString(output).getAsJsonObject();
+            List<String> versions = parseVersionList(metadata.get("versions").toString(), codexCli);
+            if (codexCli) {
+                versions = recentCodexVersions(versions);
+            }
+            if (versions.isEmpty()) {
+                throw new IOException("NPM_QUERY_INVALID_RESPONSE");
+            }
+            String latest = metadata.has("dist-tags.latest") ? metadata.get("dist-tags.latest").getAsString() : null;
+            return new VersionQueryResult(versions, versions.contains(latest) ? latest : null, null);
+        } catch (RuntimeException error) {
+            throw new IOException("NPM_QUERY_INVALID_RESPONSE", error);
+        }
+    }
+
+    private String queryRegistry(String nodePath, String npmPath, String... arguments) throws Exception {
+        ProcessBuilder builder = new ProcessBuilder(buildNpmCommand(nodePath, npmPath, arguments));
+        configureProcessEnvironment(builder);
+        String cache = getDependenciesDir().resolve(".npm-query-cache").toString();
+        if (NodeDetector.isWslPath(nodePath)) {
+            cache = WslPathUtil.convertToWslPath(cache);
+        }
+        return runNpmQueryWithCacheFallback(builder, 30_000, cache);
+    }
+
+    /** Retry cache access failures once using plugin-owned storage, preserving registry/auth/proxy settings. */
+    static String runNpmQueryWithCacheFallback(ProcessBuilder builder, long timeoutMillis, String cache) throws Exception {
+        long started = System.nanoTime();
+        try {
+            return runNpmQuery(builder, timeoutMillis);
+        } catch (IOException error) {
+            if (error.getMessage() == null || !error.getMessage().matches("NPM_QUERY_EXIT_[0-9]+: (?:EPERM|EACCES)")) {
+                throw error;
+            }
+            long remaining = timeoutMillis - TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+            if (remaining <= 0) {
+                throw new IOException("NPM_QUERY_TIMEOUT");
+            }
+            builder.command().add("--cache=" + cache);
+            return runNpmQuery(builder, remaining);
         }
     }
 
@@ -274,6 +320,56 @@ public class DependencyManager {
             return Collections.emptyList();
         }
         return sdk.getFallbackVersions();
+    }
+
+    /** Drains both pipes while enforcing the deadline, including a stalled npm registry request. */
+    static String runNpmQuery(ProcessBuilder builder, long timeoutMillis) throws Exception {
+        Process process = builder.start();
+        CompletableFuture<String> stdout = drainQueryOutput(process.getInputStream());
+        CompletableFuture<String> stderr = drainQueryOutput(process.getErrorStream());
+        try {
+            process.getOutputStream().close();
+            if (!process.waitFor(timeoutMillis, TimeUnit.MILLISECONDS)) {
+                throw new IOException("NPM_QUERY_TIMEOUT");
+            }
+            String output = stdout.get(2, TimeUnit.SECONDS);
+            String diagnostic = stderr.get(2, TimeUnit.SECONDS);
+            if (process.exitValue() != 0) {
+                Matcher code = Pattern.compile("npm (?:ERR!|error) code ([A-Z0-9_]+)").matcher(diagnostic);
+                throw new IOException("NPM_QUERY_EXIT_" + process.exitValue() + (code.find() ? ": " + code.group(1) : ""));
+            }
+            return output;
+        } catch (InterruptedException error) {
+            Thread.currentThread().interrupt();
+            throw error;
+        } finally {
+            if (process.isAlive()) {
+                process.descendants().forEach(ProcessHandle::destroyForcibly);
+                process.destroyForcibly();
+            }
+            process.getInputStream().close();
+            process.getErrorStream().close();
+        }
+    }
+
+    private static CompletableFuture<String> drainQueryOutput(InputStream input) {
+        CompletableFuture<String> result = new CompletableFuture<>();
+        Thread reader = new Thread(() -> {
+            try (input; ByteArrayOutputStream output = new ByteArrayOutputStream()) {
+                byte[] buffer = new byte[8192];
+                int read;
+                while ((read = input.read(buffer)) != -1) {
+                    // Keep draining noisy stderr without retaining unbounded diagnostics.
+                    output.write(buffer, 0, Math.min(read, Math.max(0, 1024 * 1024 - output.size())));
+                }
+                result.complete(output.toString(StandardCharsets.UTF_8));
+            } catch (IOException error) {
+                result.completeExceptionally(error);
+            }
+        }, "ccgui-npm-query-output");
+        reader.setDaemon(true);
+        reader.start();
+        return result;
     }
 
     /**
@@ -321,9 +417,53 @@ public class DependencyManager {
     }
 
     /**
-     * Installs an SDK at a requested version (synchronous).
+     * Installs an SDK at a requested version (synchronous). Waits while another install of the
+     * same SDK is running so two npm installs never write the same directory at once.
      */
     public InstallResult installSdkSync(String sdkId, String requestedVersion, Consumer<String> logCallback) {
+        return installSdkSync(sdkId, requestedVersion, logCallback, INSTALL_LOCK_WAIT_MILLIS);
+    }
+
+    /**
+     * @param lockWaitMillis how long to wait for a running install of the same SDK before giving up
+     */
+    InstallResult installSdkSync(String sdkId, String requestedVersion, Consumer<String> logCallback,
+                                 long lockWaitMillis) {
+        SdkDefinition sdk = SdkDefinition.fromId(sdkId);
+        if (sdk == null) {
+            return InstallResult.failure(sdkId, "Unknown SDK: " + sdkId, "");
+        }
+
+        if (requestedVersion != null && !requestedVersion.isBlank() && normalizeRequestedVersion(requestedVersion) == null) {
+            return InstallResult.failure(sdkId, "Invalid version: " + requestedVersion, "");
+        }
+        ReentrantLock lock = installLock(sdk);
+        if (!lock.tryLock()) {
+            if (logCallback != null) {
+                logCallback.accept("Waiting for another installation of " + sdk.getDisplayName() + " to finish...");
+            }
+            try {
+                if (!lock.tryLock(lockWaitMillis, TimeUnit.MILLISECONDS)) {
+                    return InstallResult.failure(sdkId, "Another installation of " + sdk.getDisplayName()
+                            + " is still running. Try again after it finishes.", "");
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return InstallResult.failure(sdkId, "Installation interrupted", "");
+            }
+        }
+        try {
+            return installSdkWithMaintenance(sdkId, requestedVersion, logCallback);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    static ReentrantLock installLock(SdkDefinition sdk) {
+        return INSTALL_LOCKS.computeIfAbsent(sdk, key -> new ReentrantLock());
+    }
+
+    private InstallResult installSdkWithMaintenance(String sdkId, String requestedVersion, Consumer<String> logCallback) {
         if (!"codex-cli".equals(sdkId)) {
             return installSdkSyncImpl(sdkId, requestedVersion, logCallback);
         }
@@ -416,13 +556,6 @@ public class DependencyManager {
 
     private InstallResult installSdkAt(String sdkId, String requestedVersion, Consumer<String> logCallback, Path installationDir) {
         SdkDefinition sdk = SdkDefinition.fromId(sdkId);
-        if (sdk == null) {
-            return InstallResult.failure(sdkId, "Unknown SDK: " + sdkId, "");
-        }
-
-        if (requestedVersion != null && !requestedVersion.isBlank() && normalizeRequestedVersion(requestedVersion) == null) {
-            return InstallResult.failure(sdkId, "Invalid version: " + requestedVersion, "");
-        }
         StringBuilder logs = new StringBuilder();
         Consumer<String> log = (msg) -> {
             logs.append(msg).append("\n");
@@ -488,6 +621,7 @@ public class DependencyManager {
             List<String> packages = buildPackageSpecs(sdk, normalizedRequestedVersion);
             int maxRetries = 2;
             InstallResult lastResult = null;
+            boolean installed = false;
 
             for (int attempt = 0; attempt <= maxRetries; attempt++) {
                 if (attempt > 0) {
@@ -516,13 +650,23 @@ public class DependencyManager {
                 pb.redirectErrorStream(true);
                 configureProcessEnvironment(pb);
 
-                Process process = pb.start();
+                // Streams the output into the log while enforcing the deadline.
+                NpmInstallRunner.Outcome outcome = NpmInstallRunner.run(pb, INSTALL_ATTEMPT_TIMEOUT_MILLIS, log);
+                if (outcome.timedOut()) {
+                    lastResult = InstallResult.failure(sdkId,
+                            "Installation timed out (3 minutes)", logs.toString());
+                    if (isWsl) {
+                        // Killing wsl.exe may leave npm running inside Linux; a retry would
+                        // race it in the same install folder.
+                        break;
+                    }
+                    continue; // Retry
+                }
 
-                readProcessOutput(process, 180, log);
-
-                int exitCode = process.exitValue();
+                int exitCode = outcome.exitCode();
                 if (exitCode == 0) {
                     // Installation succeeded, proceed to next steps
+                    installed = true;
                     break;
                 }
 
@@ -577,6 +721,13 @@ public class DependencyManager {
                     Thread.currentThread().interrupt();
                     return InstallResult.failure(sdkId, "Installation interrupted", logs.toString());
                 }
+            }
+
+            if (!installed) {
+                // Every attempt timed out; report it instead of falling through to success.
+                return lastResult != null
+                        ? lastResult
+                        : InstallResult.failure(sdkId, "npm install did not complete", logs.toString());
             }
 
             // 6. Create the installation marker file
