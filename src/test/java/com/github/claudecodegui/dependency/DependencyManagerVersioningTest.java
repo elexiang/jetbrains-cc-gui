@@ -16,6 +16,9 @@ public class DependencyManagerVersioningTest {
         assertEquals("0.162.0", result.latestVersion());
         assertNull(result.error());
         assertEquals(List.of("0.162.0"), DependencyManager.parseVersionInfo(payload).versions());
+        var wrapped = DependencyManager.parseVersionInfo("[" + payload + "]", true);
+        assertEquals(result.versions(), wrapped.versions());
+        assertEquals(result.latestVersion(), wrapped.latestVersion());
     }
 
     @Test
