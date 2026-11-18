@@ -1,7 +1,9 @@
 import { useCallback } from 'react';
-import type { Attachment } from '../types.js';
+import type { Attachment, ReasoningEffort } from '../types.js';
 import type { Dispatch, SetStateAction } from 'react';
-import { parseCodexCommand } from '../../../hooks/codexCommandDispatcher';
+import { isCodexEffortIndependentCommand, parseCodexCommand } from '../../../hooks/codexCommandDispatcher';
+import { getCodexReasoningCapabilities, isCodexUltraCapabilityUnconfirmed } from '../../../utils/codexReasoningCapabilities';
+import { getSessionTransitionPending } from '../../../utils/sessionTransitionState';
 
 interface CompletionLike {
   close: () => void;
@@ -14,6 +16,8 @@ export interface UseSubmitHandlerOptions {
   sdkInstalled: boolean;
   currentProvider: string;
   submitBlocked?: boolean;
+  selectedModel?: string;
+  reasoningEffort?: ReasoningEffort;
   clearInput: () => void;
   /** Invalidate text content cache to force fresh DOM read on submit */
   invalidateCache: () => void;
@@ -52,6 +56,8 @@ export function useSubmitHandler({
   sdkInstalled,
   currentProvider,
   submitBlocked = false,
+  selectedModel = '',
+  reasoningEffort = 'high',
   clearInput,
   invalidateCache,
   externalAttachments,
@@ -118,6 +124,20 @@ export function useSubmitHandler({
     }
 
     if (!cleanContent && attachments.length === 0) return;
+    // A session swap is not accepted until Java has stopped/released the old
+    // session. Keep the draft intact during that decision.
+    if (getSessionTransitionPending()) return;
+
+    if (currentProvider === 'codex' && !isCodexEffortIndependentCommand(command)
+        && isCodexUltraCapabilityUnconfirmed(selectedModel, reasoningEffort)) {
+      addToast?.(t(getCodexReasoningCapabilities().status === 'unavailable'
+        ? 'chat.codexUltraCapabilitiesUnavailable' : 'chat.codexUltraCapabilitiesLoading', {
+        defaultValue: getCodexReasoningCapabilities().status === 'unavailable'
+          ? 'Could not verify Ultra availability. Retry loading models or choose another effort.'
+          : 'Checking Ultra availability. Try sending again when model loading finishes.',
+      }), 'info');
+      return;
+    }
 
     // Close completions
     fileCompletion.close();
@@ -153,6 +173,8 @@ export function useSubmitHandler({
     sdkInstalled,
     currentProvider,
     submitBlocked,
+    selectedModel,
+    reasoningEffort,
     clearInput,
     externalAttachments,
     setInternalAttachments,

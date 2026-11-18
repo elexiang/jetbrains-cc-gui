@@ -11,3 +11,4 @@ export { CodexContextWindowSelect } from './CodexContextWindowSelect';
 export { CodexContextWindowToggle } from './CodexContextWindowToggle';
 export { LongContextToggle } from './LongContextToggle';
 export { default as DshPresetSelect } from './DshPresetSelect';
+export { default as OmpApprovalSelect } from './OmpApprovalSelect';

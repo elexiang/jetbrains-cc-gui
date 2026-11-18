@@ -1,6 +1,6 @@
 import { useCallback, useMemo, useState, useEffect, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
-import type { ButtonAreaProps, CodexFastMode, ModelInfo, PermissionMode, ReasoningEffort } from './types';
+import type { ButtonAreaProps, CodexFastMode, ModelInfo, OmpApprovalMode, PermissionMode, ReasoningEffort } from './types';
 import { DEFAULT_CLAUDE_MODEL_ID } from './types';
 import {
   CodexFastModeToggle,
@@ -8,6 +8,7 @@ import {
   DshPresetSelect,
   ModelSelect,
   ModeSelect,
+  OmpApprovalSelect,
   ProviderSelect,
   ReasoningSelect,
 } from './selectors';
@@ -59,6 +60,9 @@ export const ButtonArea = ({
   codexNativeAutoReviewAvailable = true,
   reasoningEffort = 'high',
   dshPreset = '',
+  claudeUltracode = false,
+  onClaudeUltracodeChange,
+  ompApprovalMode = 'default',
   codexFastMode = 'normal',
   onSubmit,
   onStop,
@@ -68,6 +72,7 @@ export const ButtonArea = ({
   onReasoningChange,
   onCodexFastModeChange,
   onDshPresetChange,
+  onOmpApprovalModeChange,
   onEnhancePrompt,
   alwaysThinkingEnabled = false,
   onToggleThinking,
@@ -83,7 +88,8 @@ export const ButtonArea = ({
 }: ButtonAreaProps) => {
   const { t } = useTranslation();
   // const fileInputRef = useRef<HTMLInputElement>(null);
-  const { cliModels, cliModelsLoading, cliModelsError, cliDefaultModel, cliCatalogHasEntries, cliModelsReplaceBuiltIns, cliModelsLoaded, refreshCliModels } = useCliModels(currentProvider);
+  const { cliModels, cliModelsLoading, cliModelsError, cliDefaultModel, cliCatalogHasEntries, cliModelsReplaceBuiltIns,
+    cliModelsLoaded, cliReasoningCapabilitiesUnconfirmed, refreshCliModels } = useCliModels(currentProvider, 'session');
   // Dynamic omp roles (static smol/slow/plan fallback until loaded).
   const ompRoles = useOmpRoles();
 
@@ -137,6 +143,9 @@ export const ButtonArea = ({
     // customModelsVersion intentionally forces re-read of localStorage customs.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentProvider, customModelsVersion, cliModels, cliCatalogHasEntries, cliModelsReplaceBuiltIns]);
+
+  const ompCatalog = useMemo(() => ({ models: availableModels, roles: ompRoles }), [availableModels, ompRoles]);
+  const selectedModelCapabilities = availableModels.find((model) => model.id === selectedModel)?.supportedReasoningEfforts;
 
   // When a dynamic model catalog arrives, ensure selection is a real entry.
   useEffect(() => {
@@ -242,6 +251,10 @@ export const ButtonArea = ({
     onDshPresetChange?.(preset);
   }, [onDshPresetChange]);
 
+  const handleOmpApprovalModeChange = useCallback((mode: OmpApprovalMode) => {
+    onOmpApprovalModeChange?.(mode);
+  }, [onOmpApprovalModeChange]);
+
   /**
    * Handle enhance prompt button click
    */
@@ -259,8 +272,10 @@ export const ButtonArea = ({
     selectedModel,
     permissionMode,
     reasoningEffort,
+    claudeUltracode,
     codexFastMode,
     dshPreset,
+    ompApprovalMode,
     selectedAgent?.id ?? '',
     cliModelsLoading ? 'loading' : 'ready',
   ].join('|');
@@ -312,18 +327,26 @@ export const ButtonArea = ({
           onAddModel={onAddModel}
           longContextEnabled={longContextEnabled}
           onLongContextChange={onLongContextChange}
+          claudeUltracode={claudeUltracode}
+          onClaudeUltracodeChange={onClaudeUltracodeChange}
         />
         <ReasoningSelect
           value={reasoningEffort}
           onChange={handleReasoningChange}
           selectedModel={selectedModel}
           currentProvider={currentProvider}
+          ompCatalog={ompCatalog}
+          supportedReasoningEfforts={selectedModelCapabilities}
+          reasoningCapabilitiesUnconfirmed={cliReasoningCapabilitiesUnconfirmed}
         />
         {currentProvider === 'codex' && (
           <CodexFastModeToggle value={codexFastMode} onChange={handleCodexFastModeChange} />
         )}
         {currentProvider === 'dsh' && (
           <DshPresetSelect value={dshPreset} onChange={handleDshPresetChange} />
+        )}
+        {currentProvider === 'omp' && onOmpApprovalModeChange && (
+          <OmpApprovalSelect value={ompApprovalMode} onChange={handleOmpApprovalModeChange} />
         )}
       </div>
 

@@ -170,6 +170,24 @@ async function installBridgeMocks(page: Page, customModels = [LONG_MODEL], provi
           custom: false,
         });
       }
+      if (message.startsWith('get_session_suppliers:')) {
+        const request = JSON.parse(message.slice('get_session_suppliers:'.length));
+        const providers = request.provider === 'codex' ? codexProviders : claudeProviders;
+        respond('onSessionSuppliers', { ...request, sessionId: null, bindingToken: 'viewport-binding',
+          supplierId: providers[0].id, activeSupplierId: providers[0].id,
+          suppliers: providers.map(provider => ({ id: provider.id, name: provider.name, available: true })),
+          modelCatalog: { models, defaultModel: null, replaceBuiltInOptions: false },
+        });
+      }
+      if (message.startsWith('create_new_session:')) {
+        const { transitionToken } = JSON.parse(message.slice('create_new_session:'.length));
+        setTimeout(() => {
+          window.sessionTransitionStarted?.('', '', transitionToken);
+          window.clearMessages?.(undefined, transitionToken);
+          window.setSessionId?.('', transitionToken);
+          window.historyLoadComplete?.(0, transitionToken);
+        }, 0);
+      }
     };
   }, {
     processSnapshot: NODE_PROCESS_SNAPSHOT,

@@ -17,6 +17,7 @@ export function ChatInputBoxHeader({
   sdkStatusError,
   sdkInstalled,
   currentProvider,
+  selectedModel,
   onRetrySdkStatus,
   onInstallSdk,
   t,
@@ -57,6 +58,7 @@ export function ChatInputBoxHeader({
   sdkStatusLoading: boolean;
   sdkStatusError: boolean;
   currentProvider: string;
+  selectedModel?: string;
   onRetrySdkStatus?: () => void;
   onInstallSdk?: () => void;
   t: TFunction;
@@ -142,6 +144,7 @@ export function ChatInputBoxHeader({
         selectedAgent={selectedAgent}
         onClearAgent={onClearAgent}
         currentProvider={currentProvider}
+        selectedModel={selectedModel}
         hasMessages={hasMessages}
         onRewind={onRewind}
         statusPanelExpanded={statusPanelExpanded}

@@ -43,6 +43,7 @@ interface ModelDropdownContentProps {
   onLongContextChange?: (enabled: boolean) => void;
   /** Runs the add-model flow (also closes the dropdown); absence hides the row. */
   onAddModelClick?: () => void;
+  children?: React.ReactNode;
 }
 
 /**
@@ -79,6 +80,7 @@ export const ModelDropdownContent = ({
   longContextEnabled,
   onLongContextChange,
   onAddModelClick,
+  children,
 }: ModelDropdownContentProps) => {
   return (
     <div
@@ -127,6 +129,7 @@ export const ModelDropdownContent = ({
           onLongContextChange={onLongContextChange}
         />
         <AddModelRow onAddModelClick={onAddModelClick} />
+        {children}
       </div>
     </div>
   );

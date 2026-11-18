@@ -36,6 +36,15 @@ test.beforeEach(async ({ page }) => {
     bridge.__sentAttachments = [];
     bridge.sendToJava = (message) => {
       bridge.__bridgeMessages.push(message);
+      if (message.startsWith('create_new_session:')) {
+        const { transitionToken } = JSON.parse(message.slice('create_new_session:'.length));
+        setTimeout(() => {
+          bridge.sessionTransitionStarted?.('', '', transitionToken);
+          bridge.clearMessages?.(undefined, transitionToken);
+          bridge.setSessionId?.('', transitionToken);
+          bridge.historyLoadComplete?.(0, transitionToken);
+        }, 0);
+      }
       if (message.startsWith('send_message:')) {
         const payload = JSON.parse(message.slice('send_message:'.length)) as { text: string };
         bridge.__sentMessages.push(payload.text);
@@ -1777,7 +1786,7 @@ test('Codex message dispatch failure ends waiting and leaves the next explicit s
   const input = page.locator('.input-editable');
   await input.fill('keep this failed submission');
   await input.press('Enter');
-  await expect(page.locator('.message.user').filter({ hasText: 'keep this failed submission' })).toBeVisible();
+  await expect(page.locator('.message-queue')).toContainText('keep this failed submission');
   await expect(page.getByText('Bridge is not available right now', { exact: true })).toBeVisible();
   await expect(page.locator('.waiting-indicator')).toHaveCount(0);
   expect(await sentMessages(page)).toEqual([]);

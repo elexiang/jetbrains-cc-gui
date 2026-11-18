@@ -62,7 +62,7 @@ export const AppChatArea = (props: AppChatAreaProps) => {
             }
           : { display: 'none' }}
       >
-        <ChatScreen {...chatScreenProps} />
+        <ChatScreen {...chatScreenProps} codexTurnActive={codexTurnActive} />
       </div>
       {currentView === 'history' && (
         <HistoryView

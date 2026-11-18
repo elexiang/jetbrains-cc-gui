@@ -4,6 +4,7 @@ import type { ModelInfo } from '../types';
 import { ProviderModelIcon } from '../../shared/ProviderModelIcon';
 import { MODEL_ID_TO_MAPPING_KEY, resolveModelIdForIcon } from '../modelLabelUtils';
 import { ModelDropdownContent } from './ModelDropdownContent';
+import { ModelConfigUltracodeRow } from './ModelConfigUltracodeRow';
 import { useModelSelectState } from './useModelSelectState';
 import {
   useModelDropdownLayout,
@@ -28,6 +29,8 @@ interface ModelSelectProps {
   onAddModel?: () => void;
   longContextEnabled?: boolean;
   onLongContextChange?: (enabled: boolean) => void;
+  claudeUltracode?: boolean;
+  onClaudeUltracodeChange?: (enabled: boolean) => void;
   /** Render only the dropdown, positioned as a fly-out from triggerRef. */
   embedded?: boolean;
   /** Render the list flat inside a parent popover: no positioning, no close-on-select. */
@@ -53,6 +56,8 @@ export const ModelSelect = ({
   onAddModel,
   longContextEnabled = true,
   onLongContextChange,
+  claudeUltracode = false,
+  onClaudeUltracodeChange,
   embedded = false,
   inline = false,
   triggerRef,
@@ -177,7 +182,11 @@ export const ModelSelect = ({
       longContextEnabled={longContextEnabled}
       onLongContextChange={onLongContextChange}
       onAddModelClick={onAddModel ? handleAddModel : undefined}
-    />
+    >
+      {currentProvider === 'claude' && onClaudeUltracodeChange && (
+        <ModelConfigUltracodeRow visible enabled={claudeUltracode} onChange={onClaudeUltracodeChange} />
+      )}
+    </ModelDropdownContent>
   );
 
   if (embedded || inline) {

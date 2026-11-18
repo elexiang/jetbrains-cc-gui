@@ -13,7 +13,7 @@ export const SUBMENU_HOVER_DELAY_MS = 200;
  */
 export const SUBMENU_TRIGGER_DELAY_MS = 500;
 
-export type ActiveSubmenu = 'none' | 'effort' | 'speed' | 'contextWindow' | 'preset';
+export type ActiveSubmenu = 'none' | 'effort' | 'speed' | 'contextWindow' | 'preset' | 'approval';
 
 /**
  * Hover state machine behind the model-config fly-out submenus: which
@@ -32,6 +32,7 @@ export const useModelConfigSubmenu = () => {
   const speedTriggerRef = useRef<HTMLDivElement>(null);
   const contextWindowTriggerRef = useRef<HTMLDivElement>(null);
   const presetTriggerRef = useRef<HTMLDivElement>(null);
+  const approvalTriggerRef = useRef<HTMLDivElement>(null);
 
   const clearHoverTimer = useCallback(() => {
     if (hoverTimerRef.current !== undefined) {
@@ -64,6 +65,7 @@ export const useModelConfigSubmenu = () => {
 
   const triggerRefFor = (submenu: ActiveSubmenu) => {
     if (submenu === 'preset') return presetTriggerRef.current;
+    if (submenu === 'approval') return approvalTriggerRef.current;
     if (submenu === 'effort') return effortTriggerRef.current;
     if (submenu === 'speed') return speedTriggerRef.current;
     if (submenu === 'contextWindow') return contextWindowTriggerRef.current;
@@ -97,6 +99,7 @@ export const useModelConfigSubmenu = () => {
     speedTriggerRef,
     contextWindowTriggerRef,
     presetTriggerRef,
+    approvalTriggerRef,
     openSubmenu,
     scheduleSubmenu,
     retainActiveSubmenu,
