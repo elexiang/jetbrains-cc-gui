@@ -253,7 +253,7 @@ public class SettingsHandler extends BaseMessageHandler {
                 tokenTrackerHandler.handleProxy(content);
                 return true;
             case "get_codex_subscription_quota":
-                codexSubscriptionQuotaHandler.handleGetCodexSubscriptionQuota();
+                this.codexSubscriptionQuotaHandler.handleGetCodexSubscriptionQuota(content);
                 return true;
             case "get_working_directory":
                 projectConfigHandler.handleGetWorkingDirectory();
