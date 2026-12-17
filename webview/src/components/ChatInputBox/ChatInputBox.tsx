@@ -29,6 +29,7 @@ export const ChatInputBox = memo(forwardRef<ChatInputBoxHandle, ChatInputBoxProp
   (
     {
       isLoading = false,
+      backgroundTaskCount = 0,
       selectedModel = DEFAULT_CLAUDE_MODEL_ID,
       permissionMode = 'default',
       currentProvider = 'claude',
@@ -92,8 +93,12 @@ export const ChatInputBox = memo(forwardRef<ChatInputBoxHandle, ChatInputBoxProp
       addToast,
       messageQueue,
       onRemoveFromQueue,
+      onSendFromQueue,
       onEditFromQueue,
       onReorderQueue,
+      onRequeue,
+      onSteer,
+      canSteer = false,
       autoOpenFileEnabled,
       onAutoOpenFileEnabledChange,
       longContextEnabled = true,
@@ -175,9 +180,18 @@ export const ChatInputBox = memo(forwardRef<ChatInputBoxHandle, ChatInputBoxProp
       ref,
     });
 
+    const hasDraft = hasContent || attachments.length > 0 || artifactReviews.hasReviews;
+    const backgroundStatus = !isLoading && backgroundTaskCount > 0
+      ? t('chat.backgroundTasksRunning', { count: backgroundTaskCount })
+      : undefined;
+    const backgroundStopLabel = backgroundStatus && onStop && !hasDraft && !isPreparingImages
+      ? `${t('chat.stopBackgroundTasks')} · ${backgroundStatus}`
+      : undefined;
+
     return (
       <div
         className={`chat-input-box ${isResizingInputBox ? 'is-resizing' : ''}`}
+        data-background-active={backgroundStatus ? true : undefined}
         onClick={focusInput}
         role="button"
         tabIndex={0}
@@ -225,8 +239,12 @@ export const ChatInputBox = memo(forwardRef<ChatInputBoxHandle, ChatInputBoxProp
           onToggleStatusPanel={onToggleStatusPanel}
           messageQueue={messageQueue}
           onRemoveFromQueue={onRemoveFromQueue}
+          onSendFromQueue={onSendFromQueue}
           onEditFromQueue={onEditFromQueue}
           onReorderQueue={onReorderQueue}
+          onRequeue={onRequeue}
+          onSteer={onSteer}
+          canSteer={canSteer}
           showOpenSourceBanner={showOpenSourceBanner}
           onDismissOpenSourceBanner={handleDismissOpenSourceBanner}
           autoOpenFileEnabled={autoOpenFileEnabled}
@@ -248,7 +266,7 @@ export const ChatInputBox = memo(forwardRef<ChatInputBoxHandle, ChatInputBoxProp
           editableWrapperStyle={editableWrapperStyle}
           editableRef={editableRef}
           disabled={disabled}
-          placeholder={placeholder}
+          placeholder={backgroundStatus ? `${backgroundStatus} · ${t(`settings.basic.sendShortcut.${sendShortcut}`)}` : placeholder}
           completionSuffix={inlineCompletion.suffix || ''}
           handleInput={handleInput}
           handleKeyDown={handleKeyDown}
@@ -265,8 +283,9 @@ export const ChatInputBox = memo(forwardRef<ChatInputBoxHandle, ChatInputBoxProp
 
         <ChatInputBoxFooter
           disabled={disabled}
-          hasInputContent={!isPreparingImages && (hasContent || attachments.length > 0 || artifactReviews.hasReviews)}
+          hasInputContent={!isPreparingImages && hasDraft}
           isLoading={isLoading}
+          backgroundStopLabel={backgroundStopLabel}
           isEnhancing={isEnhancing}
           selectedModel={selectedModel}
           permissionMode={permissionMode}

@@ -22,6 +22,21 @@ describe('ModelSelect', () => {
     localStorage.clear();
   });
 
+  it('refreshes the catalog only when the standalone picker opens', () => {
+    const onOpen = vi.fn();
+    render(
+      <ModelSelect value="gpt-6" models={CODEX_MODELS} currentProvider="codex"
+        onChange={vi.fn()} onOpen={onOpen} />,
+    );
+    const trigger = screen.getByTestId('model-select-trigger');
+    fireEvent.click(trigger);
+    expect(onOpen).toHaveBeenCalledTimes(1);
+    fireEvent.click(trigger);
+    expect(onOpen).toHaveBeenCalledTimes(1);
+    fireEvent.click(trigger);
+    expect(onOpen).toHaveBeenCalledTimes(2);
+  });
+
   it('rerender 后应读取最新的 Claude 模型映射', () => {
     localStorage.setItem(
       STORAGE_KEYS.CLAUDE_MODEL_MAPPING,

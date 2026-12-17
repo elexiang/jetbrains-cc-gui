@@ -4,16 +4,51 @@ interface SessionTransition {
   targetSessionId: string | null;
   phase: 'preparing' | 'accepted';
   commit: (() => void) | null;
+  restoreTitle?: () => void;
   completion: (() => void) | null;
   retryable: boolean;
   acknowledged: boolean;
 }
 
+interface TranscriptSnapshot {
+  readonly identity: string;
+  readonly firstSessionId: string | null;
+}
+
 let transition: SessionTransition | null = null;
+const pageIdentity = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+let clearCount = 0;
+let transcript: TranscriptSnapshot = { identity: `${pageIdentity}:${clearCount}`, firstSessionId: null };
+const transcriptListeners = new Set<() => void>();
 const retiredTokens = new Set<string>();
 const listeners = new Set<() => void>();
 
 export const getSessionTransitionPending = (): boolean => transition !== null;
+/** The first assigned ID owns reviews submitted while this transcript was anonymous. */
+export const getTranscriptSnapshot = () => transcript;
+export const getTranscriptIdentity = (): string => transcript.identity;
+export function subscribeTranscript(listener: () => void): () => void {
+  transcriptListeners.add(listener);
+  return () => { transcriptListeners.delete(listener); };
+}
+export function noteTranscriptSessionId(sessionId: string | null): void {
+  if (!sessionId || transcript.firstSessionId !== null) return;
+  transcript = { ...transcript, firstSessionId: sessionId };
+  for (const listener of transcriptListeners) listener();
+}
+// Undo and Diff replies can finish after their transcript was cleared.
+const retiredTranscriptSessions = new Map<string, string>();
+/** The session a cleared transcript became, if it got an ID before it was cleared. */
+export const getRetiredTranscriptSessionId = (identity: string): string | undefined => retiredTranscriptSessions.get(identity);
+export function advanceTranscriptIdentity(): void {
+  if (transcript.firstSessionId !== null) {
+    retiredTranscriptSessions.set(transcript.identity, transcript.firstSessionId);
+    if (retiredTranscriptSessions.size > 32) retiredTranscriptSessions.delete(retiredTranscriptSessions.keys().next().value!);
+  }
+  clearCount += 1;
+  transcript = { identity: `${pageIdentity}:${clearCount}`, firstSessionId: null };
+  for (const listener of transcriptListeners) listener();
+}
 export const getSessionTransitionToken = (): string | null => transition?.token ?? null;
 export const isSessionTransitionPreparing = (): boolean => transition?.phase === 'preparing';
 export const isSessionTransitionRetryable = (): boolean => transition?.retryable === true;
@@ -74,6 +109,13 @@ export function commitPendingSessionTransition(token?: string): boolean {
   return true;
 }
 
+/** An early title belongs only to the switch that requested its session. */
+export function deferSessionHistoryTitle(sessionId: string, apply: () => void): void {
+  if (transition?.phase === 'preparing' && transition.targetSessionId === sessionId) {
+    transition.restoreTitle = apply;
+  }
+}
+
 /** A completion that overtakes clear cannot commit or release the wrong view. */
 export function deferSessionTransitionCompletion(token: string | undefined, complete: () => void): boolean {
   if (!isCurrentSessionTransitionCallback(token)) return true;
@@ -85,9 +127,11 @@ export function deferSessionTransitionCompletion(token: string | undefined, comp
 /** Called at the end of clearMessages, after all reset effects are installed. */
 export function flushSessionTransitionCompletion(): void {
   if (transition?.phase !== 'accepted') return;
-  const complete = transition.completion;
+  const { restoreTitle, completion } = transition;
+  transition.restoreTitle = undefined;
   transition.completion = null;
-  complete?.();
+  restoreTitle?.();
+  completion?.();
 }
 
 /** Internal cleanup; external callbacks must check their token before calling. */

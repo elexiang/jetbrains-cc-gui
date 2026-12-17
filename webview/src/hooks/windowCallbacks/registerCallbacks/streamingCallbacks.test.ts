@@ -9,10 +9,16 @@
  *   earlier content in a duplicate bubble);
  * - the normal path appends a fresh streaming bubble.
  */
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { act, renderHook } from '@testing-library/react';
+import { useState } from 'react';
+import { registerMessageCallbacks } from './messageCallbacks';
 import { registerStreamingCallbacks, collectUnresolvedToolUseIds } from './streamingCallbacks';
+import { registerSteerCallbacks } from './steerCallbacks';
+import { useMessageQueue } from '../../useMessageQueue';
 import type { UseWindowCallbacksOptions } from '../../useWindowCallbacks';
 import type { ClaudeMessage } from '../../../types';
+import { findLastAssistantIndex, resolveStreamingAssistantIndex, useStreamingMessages } from '../../useStreamingMessages';
 
 type Ref<T> = { current: T };
 const ref = <T,>(value: T): Ref<T> => ({ current: value });
@@ -27,15 +33,46 @@ it('never marks native async questions as denied when the originating stream end
   }
 });
 
-function createHarness(initialMessages: ClaudeMessage[], turnIdCounter: number) {
+it('keeps tool order and stops the last-turn result scan at the next assistant', () => {
+  const use = (id: string) => ({ type: 'tool_use' as const, id, name: 'bash', input: {} });
+  const result = (id: string): ClaudeMessage => ({
+    type: 'user', content: '',
+    raw: JSON.stringify({ message: { content: [{ type: 'tool_result', tool_use_id: id, content: 'ok' }] } }),
+  });
+  const messages: ClaudeMessage[] = [
+    { type: 'assistant', content: '', raw: { content: [use('old')] } },
+    { type: 'assistant', content: '', raw: { content: ['a', 'b', 'c', 'd', 'e'].map(use) } },
+    result('a'), result('c'),
+    { type: 'assistant', content: 'next' },
+    result('b'),
+  ];
+  const previous = window.__deniedToolIds;
+  try {
+    window.__deniedToolIds = new Set(['d']);
+    expect(collectUnresolvedToolUseIds(messages)).toEqual(['b', 'e']);
+    expect(collectUnresolvedToolUseIds(messages, 'all')).toEqual(['old', 'e']);
+    expect([...window.__deniedToolIds]).toEqual(['d']);
+  } finally {
+    window.__deniedToolIds = previous;
+  }
+});
+
+function createHarness(
+  initialMessages: ClaudeMessage[],
+  turnIdCounter: number,
+  extraOptions: Partial<UseWindowCallbacksOptions> = {},
+) {
   let messages = [...initialMessages];
   let blockResetCount = 0;
+  type Update = (prev: ClaudeMessage[]) => ClaudeMessage[];
+  let deferred: Update[] | undefined;
+  const setLoading = vi.fn();
+  const patchAssistantForStreaming = vi.fn((message: ClaudeMessage) => message);
 
   const refs = {
     streamingContentRef: ref(''),
     streamingThinkingRef: ref(''),
     isStreamingRef: ref(false),
-    useBackendStreamingRenderRef: ref(false),
     autoExpandedThinkingKeysRef: ref(new Set<string>()),
     streamingMessageIndexRef: ref(-1),
     streamingTurnIdRef: ref(-1),
@@ -50,23 +87,311 @@ function createHarness(initialMessages: ClaudeMessage[], turnIdCounter: number) 
 
   const options = {
     ...refs,
-    setMessages: (updater: ClaudeMessage[] | ((prev: ClaudeMessage[]) => ClaudeMessage[])) => {
+    setMessages: (updater: ClaudeMessage[] | Update) => {
+      if (deferred && typeof updater === 'function') {
+        deferred.push(updater);
+        return;
+      }
       messages = typeof updater === 'function' ? updater(messages) : updater;
     },
     setStreamingActive: () => {},
-    setLoading: () => {},
+    setLoading,
     setLoadingStartTime: () => {},
     setIsThinking: () => {},
     setExpandedThinking: () => {},
-    getOrCreateStreamingAssistantIndex: () => -1,
-    patchAssistantForStreaming: (message: ClaudeMessage) => message,
-    findLastAssistantIndex: (list: ClaudeMessage[]) =>
-      list.reduce((acc, m, i) => (m.type === 'assistant' ? i : acc), -1),
+    // The production lookup, so timer paths see the same fallback as the app.
+    getOrCreateStreamingAssistantIndex: (list: ClaudeMessage[]) =>
+      resolveStreamingAssistantIndex(list, refs.streamingMessageIndexRef),
+    patchAssistantForStreaming,
+    findLastAssistantIndex,
+    ...extraOptions,
   } as unknown as UseWindowCallbacksOptions;
 
   registerStreamingCallbacks(options);
-  return { refs, getMessages: () => messages, getBlockResetCount: () => blockResetCount };
+  function deferDuring(callback: () => void) {
+    const updates: Update[] = [];
+    deferred = updates;
+    callback();
+    deferred = undefined;
+    return () => {
+      expect(updates.length).toBeGreaterThan(0);
+      for (const update of updates) messages = update(messages);
+    };
+  }
+  return {
+    refs, getMessages: () => messages, getBlockResetCount: () => blockResetCount,
+    deferDuring, setLoading, patchAssistantForStreaming,
+  };
 }
+
+describe('stream callback ordering across stops', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    window.__sessionTransitioning = false;
+    window.__minAcceptedUpdateSequence = 0;
+    window.__pendingUpdateJson = null;
+    window.__pendingUpdateSequence = null;
+  });
+
+  afterEach(() => {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+    window.__stallWatchdogInterval = null;
+    window.__minAcceptedUpdateSequence = 0;
+    window.__pendingUpdateJson = null;
+    window.__pendingUpdateSequence = null;
+    window.__streamEndProcessedTurnId = undefined;
+  });
+
+  it.each(['claude', 'codex'])('ignores previous %s end sequences without consuming the new turn', (provider) => {
+    const { refs, getMessages, setLoading } = createHarness([], 0);
+    refs.currentProviderRef.current = provider;
+    window.onStreamStart!();
+    window.onContentDelta!('first');
+    window.onStreamEnd!(10);
+    window.onStreamEnd!('10');
+    expect(setLoading).toHaveBeenCalledTimes(1);
+    window.onStreamStart!();
+    window.onContentDelta!('second');
+    for (const oldEnd of ['10', 9]) {
+      window.onStreamEnd!(oldEnd);
+      expect(refs.isStreamingRef.current).toBe(true);
+      expect(refs.streamingContentRef.current).toBe('second');
+      expect(setLoading).toHaveBeenCalledTimes(1);
+    }
+    // The final snapshot and end signal for this turn share one sequence.
+    window.__minAcceptedUpdateSequence = 11;
+    window.onStreamEnd!('11');
+    expect(getMessages()).toMatchObject([
+      { content: 'first', isStreaming: false, __turnId: 1 },
+      { content: 'second', isStreaming: false, __turnId: 2 },
+    ]);
+    expect(setLoading).toHaveBeenCalledTimes(2);
+  });
+
+  it('finalizes a stalled stream once at 60 seconds and preserves the last delta', () => {
+    const { getMessages, setLoading } = createHarness([], 0);
+    window.onStreamStart!();
+    window.onContentDelta!('partial');
+    vi.advanceTimersByTime(59_999);
+    expect(setLoading).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(window.__stallWatchdogInterval).toBeNull();
+    expect(setLoading).toHaveBeenCalledExactlyOnceWith(false);
+    expect(getMessages()).toMatchObject([{ content: 'partial', __turnId: 1, isStreaming: false }]);
+    window.onStreamEnd!(-1);
+    vi.advanceTimersByTime(60_000);
+    expect(setLoading).toHaveBeenCalledExactlyOnceWith(false);
+    expect(getMessages()).toMatchObject([{ content: 'partial', __turnId: 1, isStreaming: false }]);
+  });
+
+  it.each(['applied', 'buffered'])('ignores a late numbered end when stop closes the %s snapshot', (stage) => {
+    const { refs } = createHarness([], 0);
+    window.onStreamStart!();
+    if (stage === 'buffered') {
+      window.__pendingUpdateJson = JSON.stringify([{ type: 'assistant', content: 'old turn' }]);
+      window.__pendingUpdateSequence = 8;
+    } else {
+      window.__minAcceptedUpdateSequence = 8;
+    }
+    window.onStreamEnd!();
+    window.onStreamStart!();
+    window.onStreamEnd!(8);
+    expect(refs.isStreamingRef.current).toBe(true);
+    expect(window.__minAcceptedUpdateSequence).toBe(8);
+    window.__minAcceptedUpdateSequence = 9;
+    window.onStreamStart!('replay');
+    window.onStreamEnd!(9);
+    expect(refs.isStreamingRef.current).toBe(false);
+  });
+
+  it.each([undefined, -1])('accepts unsequenced stop %s and drops late deltas before the next turn', (stop) => {
+    const { refs, getMessages, getBlockResetCount } = createHarness([], 0);
+    window.__minAcceptedUpdateSequence = 6;
+    window.onStreamStart!();
+    window.onContentDelta!('partial');
+    window.onStreamEnd!(stop);
+    window.onContentDelta!('late');
+    window.onThinkingDelta!('late');
+    window.onBlockReset!();
+    vi.advanceTimersByTime(64);
+    expect(getBlockResetCount()).toBe(0);
+    expect(refs.streamingContentRef.current).toBe('');
+    expect(refs.streamingThinkingRef.current).toBe('');
+    expect(window.__minAcceptedUpdateSequence).toBe(6);
+    window.onStreamStart!();
+    window.onContentDelta!('next');
+    window.onStreamEnd!(7);
+    expect(getMessages()).toMatchObject([
+      { content: 'partial', isStreaming: false },
+      { content: 'next', isStreaming: false },
+    ]);
+  });
+
+  it.each(['summary', 'blocks'])('keeps the longest prefix of one answer when a replay ends (%s)', shape => {
+    const tokens = ['答', '🧩', '答'];
+    const prefix = (count: number) => tokens.slice(0, count).join('');
+    const snapshot = (content: string): ClaudeMessage => ({
+      type: 'assistant', content,
+      raw: shape === 'blocks' ? { message: { content: [{ type: 'text', text: content }] } } : undefined,
+    });
+    // The visible row, replayed deltas and pending snapshot can all be at
+    // different positions when stop arrives before the next render timer.
+    for (let visible = 1; visible <= tokens.length; visible++) {
+      for (let streamed = 0; streamed <= tokens.length; streamed++) {
+        for (let pending = 0; pending <= tokens.length; pending++) {
+          const scenario = JSON.stringify({ visible, streamed, pending });
+          const { getMessages } = createHarness([snapshot(prefix(visible))], 0);
+          window.onStreamStart!('replay');
+          for (const token of tokens.slice(0, streamed)) window.onContentDelta!(token);
+          if (pending) window.__pendingUpdateJson = JSON.stringify([snapshot(prefix(pending))]);
+          window.onStreamEnd!();
+          window.onStreamEnd!();
+          vi.advanceTimersByTime(40);
+
+          const text = prefix(Math.max(visible, streamed, pending));
+          expect(getMessages(), scenario).toMatchObject([{
+            type: 'assistant', content: text, isStreaming: false,
+            raw: { message: { content: [{ type: 'text', text }] } },
+          }]);
+        }
+      }
+    }
+  });
+
+  it.each(['before', 'after', 'pending', 'late', 'caught-up', 'immediate-stop'])(
+    'restores a replay snapshot and suffix deltas (%s)', order => {
+      const { result } = renderHook(useStreamingMessages);
+      let messages: ClaudeMessage[] = [];
+      const options = {
+        ...result.current,
+        currentProviderRef: ref('claude'), currentSessionIdRef: ref('thread'),
+        setMessages: (next: ClaudeMessage[] | ((prev: ClaudeMessage[]) => ClaudeMessage[])) => {
+          messages = typeof next === 'function' ? next(messages) : next;
+        },
+        setStreamingActive: vi.fn(), setLoading: vi.fn(), setLoadingStartTime: vi.fn(), setIsThinking: vi.fn(),
+        setExpandedThinking: vi.fn(), addToast: vi.fn(), setStatus: vi.fn(), setHistoryData: vi.fn(),
+      } as unknown as UseWindowCallbacksOptions;
+      registerMessageCallbacks(options, vi.fn(), vi.fn());
+      registerStreamingCallbacks(options);
+      const prefix = order === 'caught-up' ? 'Hello there' : 'Hello';
+      const snapshot = () => window.updateMessages!(JSON.stringify([
+        { type: 'user', content: 'question' },
+        { type: 'assistant', content: prefix, raw: { message: { content: [
+          { type: 'thinking', thinking: 'old' }, { type: 'text', text: prefix },
+        ] } } },
+      ]), 1);
+      if (order === 'before') snapshot();
+      window.onStreamStart!('replay', order === 'before' ? undefined : '5');
+      if (order !== 'before' && order !== 'late') snapshot();
+      if (order === 'after') vi.advanceTimersByTime(100);
+      window.onContentDelta!(' there');
+      if (order === 'immediate-stop') {
+        window.onStreamEnd!();
+        expect(messages).toMatchObject([{ type: 'user' }, { content: 'Hello there', isStreaming: false }]);
+        return;
+      }
+      if (order === 'late') {
+        vi.advanceTimersByTime(100);
+        snapshot();
+      }
+      vi.advanceTimersByTime(100);
+      expect(messages.at(-1)).toMatchObject({ content: 'Hello there', isStreaming: true });
+      window.onContentDelta!(' my friend!');
+      vi.advanceTimersByTime(100);
+      expect(messages.at(-1)).toMatchObject({
+        content: 'Hello there my friend!', isStreaming: true,
+        raw: { message: { content: [
+          { type: 'thinking', thinking: 'old' }, { type: 'text', text: 'Hello there my friend!' },
+        ] } },
+      });
+      window.onStreamEnd!();
+      expect(messages.at(-1)).toMatchObject({ content: 'Hello there my friend!', isStreaming: false });
+      window.onStreamStart!();
+      window.onContentDelta!('new turn');
+      vi.advanceTimersByTime(100);
+      expect(messages.at(-1)?.content).toBe('new turn');
+      window.onStreamEnd!();
+    },
+  );
+
+  it('keeps the original bubble identity when React batches start and stop together', () => {
+    const { refs, getMessages, deferDuring } = createHarness([], 0);
+    const commit = deferDuring(() => {
+      window.onStreamStart!();
+      window.onContentDelta!('partial');
+      window.onStreamEnd!();
+    });
+    commit();
+    expect(getMessages()).toMatchObject([{ content: 'partial', isStreaming: false, __turnId: 1 }]);
+    expect(refs.streamingMessageIndexRef.current).toBe(-1);
+  });
+
+  it.each(['onContentDelta', 'onThinkingDelta'] as const)(
+    'coalesces a burst on %s at the 33 ms deadline without an extra timer tick',
+    (channel) => {
+      const { patchAssistantForStreaming } = createHarness([], 0);
+      window.onStreamStart!();
+      const emit = window[channel]!;
+      emit('first');
+      vi.advanceTimersByTime(16);
+      expect(patchAssistantForStreaming).toHaveBeenCalledTimes(1);
+      emit('second');
+      vi.advanceTimersByTime(15);
+      emit('third');
+      vi.advanceTimersByTime(17);
+      expect(patchAssistantForStreaming).toHaveBeenCalledTimes(1);
+      vi.advanceTimersByTime(1);
+      expect(patchAssistantForStreaming).toHaveBeenCalledTimes(2);
+      vi.advanceTimersByTime(50);
+      expect(patchAssistantForStreaming).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it('recovers from a backwards clock jump instead of retrying until wall time catches up', () => {
+    const { refs, patchAssistantForStreaming } = createHarness([], 0);
+    window.onStreamStart!();
+    window.onContentDelta!('first');
+    vi.advanceTimersByTime(16);
+    window.onContentDelta!('second');
+    vi.setSystemTime(Date.now() - 60_000);
+    vi.advanceTimersByTime(33);
+    expect(patchAssistantForStreaming).toHaveBeenCalledTimes(2);
+    expect(refs.lastContentUpdateRef.current).toBe(Date.now());
+    expect(refs.contentUpdateTimeoutRef.current).toBeNull();
+  });
+
+  it.each([undefined, 'replay'])('does not inherit pending timers after a missing end (start=%s)', (mode) => {
+    const { refs, patchAssistantForStreaming } = createHarness([], 0);
+    window.onStreamStart!();
+    window.onContentDelta!('old');
+    window.onThinkingDelta!('old thought');
+    vi.advanceTimersByTime(15);
+    window.onStreamStart!(mode);
+    window.onContentDelta!('fresh');
+    vi.advanceTimersByTime(1);
+    expect(patchAssistantForStreaming).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(15);
+    expect(patchAssistantForStreaming).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ __turnId: 2 }));
+    expect(refs.streamingContentRef.current).toBe('fresh');
+    expect(refs.streamingThinkingRef.current).toBe('');
+  });
+
+  it('drops queued text and thinking renders when React resumes during a new turn', () => {
+    const { deferDuring, patchAssistantForStreaming } = createHarness([], 0);
+    window.onStreamStart!();
+    window.onContentDelta!('partial');
+    window.onThinkingDelta!('old thought');
+    const resume = deferDuring(() => vi.advanceTimersByTime(16));
+    window.onStreamEnd!();
+    window.onStreamStart!();
+    resume();
+    expect(patchAssistantForStreaming).not.toHaveBeenCalled();
+    window.onContentDelta!('new');
+    vi.advanceTimersByTime(64);
+    expect(patchAssistantForStreaming).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ __turnId: 2 }));
+  });
+});
 
 describe('onStreamStart bubble routing', () => {
   beforeEach(() => {
@@ -403,6 +728,45 @@ describe('onStreamEnd append guard for a pending backend snapshot', () => {
       .toBe('полный ответ');
   });
 
+  it.each([0, 4])('relocates the stamped turn when history shifts index %i before commit', index => {
+    const history: ClaudeMessage = { type: 'assistant', content: 'same', __turnId: 1, raw: { uuid: 'old' } };
+    const question: ClaudeMessage = { type: 'user', content: 'again' };
+    harness = createHarness([history, question, {
+      type: 'assistant', content: 'same', __turnId: 2, isStreaming: true, raw: { uuid: 'live' },
+    }], 2);
+    harness.refs.isStreamingRef.current = true;
+    harness.refs.streamingTurnIdRef.current = 2;
+    harness.refs.streamingMessageIndexRef.current = index;
+    harness.refs.streamingContentRef.current = 'same plus tail';
+    const commit = harness.deferDuring(() => window.onStreamEnd!(1));
+    commit();
+    expect(harness.getMessages()).toMatchObject([
+      history, question,
+      { content: 'same plus tail', __turnId: 2, raw: { uuid: 'live' }, isStreaming: false },
+    ]);
+  });
+
+  it.each([true, false])('uses an untagged last assistant only while streaming (%s)', isStreaming => {
+    const row: ClaudeMessage = { type: 'assistant', content: 'same', isStreaming };
+    harness = createHarness([row], 2);
+    harness.refs.isStreamingRef.current = true;
+    harness.refs.streamingTurnIdRef.current = 2;
+    window.__pendingUpdateJson = JSON.stringify([{ type: 'assistant', content: 'same plus tail' }]);
+    window.onStreamEnd!(1);
+    const final = { type: 'assistant', content: 'same plus tail', isStreaming: false, __turnId: 2 };
+    expect(harness.getMessages()).toMatchObject(isStreaming ? [final] : [row, final]);
+  });
+
+  it('leaves an older stamped turn untouched even if its UUID matches the pending assistant', () => {
+    const old: ClaudeMessage = { type: 'assistant', content: 'old', __turnId: 1, raw: { uuid: 'same' } };
+    harness = createHarness([old], 2);
+    harness.refs.isStreamingRef.current = true;
+    harness.refs.streamingTurnIdRef.current = 2;
+    window.__pendingUpdateJson = JSON.stringify([{ ...old, content: 'late' }]);
+    window.onStreamEnd!(1);
+    expect(harness.getMessages()).toEqual([old]);
+  });
+
   it('does not overwrite another assistant at a stale but valid index', () => {
     const older: ClaudeMessage = {
       type: 'assistant', content: 'older answer', __turnId: 1,
@@ -553,5 +917,86 @@ describe('onStreamEnd append guard for a pending backend snapshot', () => {
     // The conflicting streaming bubble is left untouched.
     expect(harness.getMessages()[0].content).toBe('other turn');
     expect(harness.getMessages()[0].isStreaming).toBe(true);
+  });
+});
+
+describe('steer settlement at stream end', () => {
+  beforeEach(() => {
+    window.__sessionTransitioning = false;
+    window.__streamEndProcessedTurnId = undefined;
+  });
+
+  afterEach(() => {
+    delete window.__streamEndProcessedTurnId;
+    delete window.__pendingStreamStartAt;
+    if (window.__stallWatchdogInterval != null) {
+      clearInterval(window.__stallWatchdogInterval);
+      window.__stallWatchdogInterval = null;
+    }
+  });
+
+  it('settles unsettled steers once the turn ends', () => {
+    // Assert the RESULT, not just the call: the steered row must end up
+    // `steered` and be skipped by the idle dispatcher.
+    const settle = vi.fn();
+    createHarness([{ type: 'user', content: 'q1' }], 0, {
+      steerCallbacksRef: { current: { settleUnsettledAtStreamEnd: settle } },
+    } as unknown as Partial<UseWindowCallbacksOptions>);
+
+    window.onStreamEnd!();
+
+    expect(settle).toHaveBeenCalledTimes(1);
+  });
+
+  it('removes the delivered row from the queue after the turn-end settlement', () => {
+    // End to end through the real state machine: a pending steer, stream end,
+    // then an idle turn — the message is already in the conversation, so its
+    // queue row is gone and nothing is re-sent.
+    const onExecute = vi.fn(() => 'started' as const);
+    const addToast = vi.fn();
+    const queueRef: { current: unknown } = { current: null };
+    const senderRef = { current: { steerMessage: vi.fn(() => 'started' as const) } };
+    const view = renderHook(() => {
+      const [loading, setLoading] = useState(true);
+      const queue = useMessageQueue({ isLoading: loading, onExecute });
+      return { queue, setLoading };
+    });
+    queueRef.current = view.result.current.queue;
+    const steer = registerSteerCallbacks({
+      addToast,
+      setMessages: () => {},
+      currentSessionIdRef: { current: 'session-a' },
+      steerQueueRef: queueRef as never,
+      steerSenderRef: senderRef,
+    }, { current: (key: string, opts?: { defaultValue?: string }) => opts?.defaultValue ?? key } as never);
+
+    let id = '';
+    act(() => { id = view.result.current.queue.enqueue('steer then end'); });
+    act(() => { steer.handleSteerFromQueue(id); });
+    createHarness([{ type: 'user', content: 'q1' }], 0, {
+      steerCallbacksRef: { current: { settleUnsettledAtStreamEnd: steer.settleUnsettledAtStreamEnd } },
+    } as unknown as Partial<UseWindowCallbacksOptions>);
+
+    act(() => { window.onStreamEnd!(); });
+
+    // Delivered: the row is removed from the queue entirely.
+    expect(view.result.current.queue.queue).toHaveLength(0);
+    // The idle dispatcher (loading flipped false) has nothing to send.
+    act(() => { view.result.current.setLoading(false); });
+    expect(onExecute).not.toHaveBeenCalled();
+    expect(view.result.current.queue.queue).toHaveLength(0);
+  });
+
+  it('does not settle steers for an end that belongs to an older turn', () => {
+    const settle = vi.fn();
+    createHarness([{ type: 'user', content: 'q1' }], 0, {
+      steerCallbacksRef: { current: { settleUnsettledAtStreamEnd: settle } },
+    } as unknown as Partial<UseWindowCallbacksOptions>);
+    // A freshly dispatched turn is still waiting for its stream start.
+    window.__pendingStreamStartAt = Date.now();
+
+    window.onStreamEnd!();
+
+    expect(settle).not.toHaveBeenCalled();
   });
 });

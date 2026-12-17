@@ -119,37 +119,16 @@ interface Window {
   /** A full-thread reload replaced the paged view: no earlier page is left to fetch. */
   codexHistoryFullyLoaded?: (sessionId: string) => void;
   codexHistoryPageRenderComplete?: () => void;
-  __codexHistoryPageInfo?: {
-    pageId: string;
-    sessionId: string;
-    mode: 'replace' | 'prepend';
-    fromTurn: number;
-    toTurn: number;
-    totalTurns: number;
-    hasMore: boolean;
-    loadedMessageCount: number;
-    cursorReset?: boolean;
-    source?: 'native' | 'legacy';
-    cursor?: unknown;
-    requestCursor?: unknown;
-    partial?: boolean;
-  };
+  __codexHistoryPageInfo?: import('./types').CodexHistoryPageInfo;
+
+  /** Ordered chunks of a prompt index or one independently read historical turn. */
+  receiveHistoryDirectory?: (id: string, index: string, count: string, chunk: string) => void;
 
   // Claude history pagination callbacks
   claudeHistoryPageInfo?: (json: string) => void;
   claudeHistoryPageError?: (json: string) => void;
   /** Cached Claude pagination state so a remounted MessageList can restore it. */
-  __claudeHistoryPageInfo?: {
-    pageId: string;
-    sessionId: string;
-    mode: 'replace' | 'prepend';
-    fromTurn: number;
-    toTurn: number;
-    totalTurns: number;
-    hasMore: boolean;
-    loadedMessageCount: number;
-    cursorReset?: boolean;
-  };
+  __claudeHistoryPageInfo?: import('./types').CodexHistoryPageInfo;
 
   /**
    * History load complete callback - invoked when history messages finish loading.
@@ -197,6 +176,19 @@ interface Window {
    * rendering. A later updateMessages snapshot supersedes the appended copy.
    */
   onInterTurnMessage?: (json: string) => void;
+
+  /** Native inter-turn work begins with main-session output and ends on result or runtime disposal. */
+  onClaudeFollowUpActivity?: (sessionId: string, active: 'true' | 'false') => void;
+
+  /**
+   * Authoritative steer receipt: { steerId, sessionId, status, steerUuid?,
+   * rowUuid?, atResult?, reason? }. status is accepted | folded | undelivered |
+   * rejected; it is the only signal that settles a steered queue row.
+   */
+  onSteerReceipt?: (json: string) => void;
+
+  /** Live runtime steer capability: { sessionId, steer }. */
+  onSteerCapabilities?: (json: string) => void;
 
   /** Structured native Codex app-server event envelope. */
   onCodexRuntimeEvent?: (eventJson: string) => void;
@@ -589,10 +581,8 @@ interface Window {
    */
   skillToggleResult?: (json: string) => void;
 
-  /**
-   * TokenTracker bridge response callback (correlated by requestId)
-   */
-  onTokenTrackerResponse?: (json: string) => void;
+  onUsageStatistics?: (id: string, update: import('./components/UsageStatistics/data').Update) => void;
+  onUsageExport?: (id: string, success: boolean | null) => void;
 
   /**
    * Update slash commands list (from SDK)
@@ -727,6 +717,11 @@ interface Window {
   onCodeFontConfigReceived?: (json: string) => void;
 
   /**
+   * Browser page zoom was put back to 100%; the payload carries the zoom level it had before
+   */
+  onPageZoomReset?: (json: string) => void;
+
+  /**
    * IDE theme received callback - receives IDE theme configuration
    */
   onIdeThemeReceived?: (json: string) => void;
@@ -735,6 +730,9 @@ interface Window {
    * IDE theme changed callback - invoked when the IDE theme changes
    */
   onIdeThemeChanged?: (json: string) => void;
+
+  /** The IDE sends an empty URL when there is no wallpaper for this panel. */
+  onIdeBackgroundChanged?: (enabled: boolean, url: string) => void;
 
   /**
    * Update agents list
@@ -845,9 +843,13 @@ interface Window {
   // ============================================================================
 
   /**
-   * Stream start callback - called when streaming begins
+   * Starts streaming. Replay may carry pre-boundary text, thinking and block offsets for delta providers.
+   * The optional stream ID lets a replay reuse the reply an ordinary start created on this page.
    */
-  onStreamStart?: (mode?: string | boolean) => void;
+  onStreamStart?: (
+    mode?: string | boolean, replayBaseline?: string | number, replaySequence?: string | number, streamId?: string,
+  ) => void;
+  __seedStreamingReplay?: (snapshot: import('./types').ClaudeMessage[]) => void;
 
   /**
    * Content delta callback - called when a content delta is received
@@ -919,7 +921,7 @@ interface Window {
   /** Apply and clear `__deferredTransitionUpdateMessages` after the guard is released. */
   __flushDeferredTransitionUpdateMessages?: () => void;
 
-  /** Clear active inter-turn follow-up grouping when a new prompt or stream starts. */
+  /** Clear inter-turn grouping when the transcript resets or a foreground turn takes over. */
   __resetActiveInterTurnId?: () => void;
 
   /**
@@ -986,6 +988,8 @@ interface Window {
   /** Re-schedule deferred delta rendering once the pending snapshot has been applied. */
   __flushDeferredStreamingRenders?: () => void;
   __minAcceptedUpdateSequence?: number;
+  /** Positive sequence already seen before the current live turn started. */
+  __previousTurnSequence?: number;
   /** Number of paged history messages prepended ahead of the backend session snapshot. */
   __prependedHistoryMessageCount?: number;
   /** Backend index represented by the first non-prepended message; zero means its full prefix is present. */
@@ -1001,12 +1005,14 @@ interface Window {
   onRewindResult?: (json: string) => void;
 
   /**
-   * Undo file result callback - returns the result of a single-file undo operation
+   * A row undo echoes requestId. A native Diff rejection carries its frozen review origin.
+   * Replies without either (pre-requestId bridges) are matched by filePath.
    */
   onUndoFileResult?: (json: string) => void;
 
   /**
-   * Undo all files result callback - returns the result of a batch undo operation
+   * A batch undo echoes requestId and reports successfulFiles on partial failure.
+   * A legacy reply without requestId settles the pending batch when it reports an outcome.
    */
   onUndoAllFileResult?: (json: string) => void;
 
@@ -1017,7 +1023,9 @@ interface Window {
 
   /**
    * Handle interactive diff result - processes the result of an interactive diff action (Apply/Reject)
-   * @param json JSON string containing { filePath, action, content?, error? }
+   * @param json JSON string containing { filePath, action, error?, sessionId?, provider?, ledgerKeys? }
+   *   `sessionId`/`provider`/`ledgerKeys` are the origin of the reviewed operations; their
+   *   presence routes the receipt to the per-session review checkpoint instead of this session.
    */
   handleDiffResult?: (json: string) => void;
 
@@ -1035,6 +1043,8 @@ interface Window {
    * Payload is a map of tool id → { id, name, binaryName, installed, version?, path?, error? }.
    */
   updateCliStatus?: (json: string) => void;
+  onCliUpdateInstall?: (json: string) => void;
+  onCliUpdateCheck?: (json: string) => void;
 
   /**
    * Dependency install progress callback
@@ -1189,6 +1199,9 @@ interface Window {
 
   /** Native Claude workflow preference for this tab, including explicit off. */
   __INITIAL_TAB_CLAUDE_ULTRACODE__?: boolean;
+
+  /** Independent Gemini sandbox preference for this tab, including explicit off. */
+  __INITIAL_TAB_GEMINI_SANDBOX__?: boolean;
 
   /** User-installed DSH agent preset ids discovered from the DSH home. */
   __INITIAL_DSH_PRESETS__?: string[];

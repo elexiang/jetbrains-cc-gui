@@ -2,14 +2,15 @@
  * messageCallbacks.test.ts
  *
  * Claude history page info routing:
- * - the CLI-derived title is stored even when the page info arrives before the
- *   webview learns its session id (Java-driven auto-restore), because the entry
- *   is keyed by session and re-validated when read;
- * - the pagination cache and the dispatched event stay scoped to the session on
- *   screen, so a stale page info cannot drive the earlier-page loader.
+ * - a CLI-derived title is stored when the page info arrives before the webview
+ *   learns its session id (Java-driven auto-restore);
+ * - once a session is bound, a page for another session is ignored so it cannot
+ *   evict the active title or drive the earlier-page loader.
  */
 import { describe, it, expect, beforeEach } from 'vitest';
+import { act, renderHook } from '@testing-library/react';
 import { registerMessageCallbacks } from './messageCallbacks';
+import { useClaudeFollowUpActivity } from '../../useClaudeFollowUpActivity';
 import type { UseWindowCallbacksOptions } from '../../useWindowCallbacks';
 import type { StartupHistoryLoadState } from '../../../types/startupHistory';
 import type { ClaudeMessage } from '../../../types';
@@ -48,7 +49,6 @@ function createHarness(currentSessionId: string | null, deferUpdates = false) {
     suppressNextStatusToastRef: ref(false),
     streamingContentRef: ref(''),
     isStreamingRef: isStreaming,
-    useBackendStreamingRenderRef: ref(false),
     streamingMessageIndexRef: ref(-1),
     streamingTurnIdRef: ref(-1),
     turnIdCounterRef: ref(0),
@@ -71,13 +71,16 @@ function createHarness(currentSessionId: string | null, deferUpdates = false) {
     },
   } as unknown as UseWindowCallbacksOptions;
 
-  registerMessageCallbacks(options, () => {}, () => {});
+  const flushInterTurnOutput = registerMessageCallbacks(options, () => {}, () => {});
   const dispatch = window.claudeHistoryPageInfo;
   if (!dispatch) throw new Error('claudeHistoryPageInfo was not registered');
   return {
     storedTitles,
     startupHistoryUpdates,
     dispatch,
+    flushInterTurnOutput,
+    provider: options.currentProviderRef,
+    session: options.currentSessionIdRef,
     getMessages: () => messages,
     flushUpdates: () => {
       for (const updater of pendingUpdates.splice(0)) {
@@ -186,16 +189,65 @@ describe('claudeHistoryPageInfo', () => {
     expect(second).toBe(first);
   });
 
-  it('drops pagination state for a session that is not on screen', () => {
+  it('drops a page for a session that is not on screen without touching the active title', () => {
+    const harness = createHarness('s1');
+    harness.dispatch(pageInfo());
+    harness.dispatch(pageInfo({ sessionId: 'other', sessionTitle: 'Stale title', hasMore: false }));
+    expect(harness.storedTitles.at(-1)).toEqual({ sessionId: 's1', title: 'CLI title' });
+    expect(window.__claudeHistoryPageInfo?.sessionId).toBe('s1');
+  });
+
+  it('drops pagination state and title for a page that does not match the bound session', () => {
     const harness = createHarness('other');
     harness.dispatch(pageInfo({ hasMore: false }));
+    expect(harness.storedTitles).toHaveLength(0);
     expect(window.__claudeHistoryPageInfo).toBeUndefined();
   });
+});
+
+it('does not reuse a different steer with the same timestamp and text', () => {
+  const harness = createHarness('s1');
+  const prompt = { type: 'user', content: 'question' };
+  const steer = (steerId: string) => ({
+    type: 'user', content: 'continue', timestamp: 1000, raw: { steered: true, steerId },
+  });
+  const reply = { type: 'assistant', content: 'OK' };
+  window.updateMessages!(JSON.stringify([prompt, steer('second'), reply]));
+  window.updateMessages!(JSON.stringify([prompt, steer('first'), steer('second'), reply]));
+  expect(harness.getMessages().slice(1, 3)).toEqual([steer('first'), steer('second')]);
+});
+
+it.each([
+  { steered: true, steerId: 'attempt' },
+  { uuid: 'saved-row' },
+  { message: { content: [{ type: 'tool_result', tool_use_id: 'call', content: 'finished' }] } },
+])('accepts raw corrections in an unchanged transcript row: %j', raw => {
+  const harness = createHarness('s1');
+  const row: ClaudeMessage = { type: 'user', content: 'continue', timestamp: '2026-12-16T00:00:00Z', raw: { steerId: 'attempt' } };
+  const reply: ClaudeMessage = { type: 'assistant', content: 'OK' };
+  window.updateMessages!(JSON.stringify([row, reply]));
+  const corrected = { ...row, raw: { ...(row.raw as object), ...raw } };
+  window.updateMessages!(JSON.stringify([corrected, reply]));
+  expect(harness.getMessages()[0]).toEqual(corrected);
+  const accepted = harness.getMessages()[0];
+  window.updateMessages!(JSON.stringify([corrected, reply]));
+  expect(harness.getMessages()[0]).toBe(accepted);
+});
+
+it('reuses the unchanged trailing row on an identical snapshot', () => {
+  const harness = createHarness('s1');
+  const row: ClaudeMessage = { type: 'user', content: 'continue', timestamp: '2026-12-16T00:00:00Z' };
+  const reply: ClaudeMessage = { type: 'assistant', content: 'OK', timestamp: '2026-12-16T00:00:01Z' };
+  window.updateMessages!(JSON.stringify([row, reply]));
+  const accepted = harness.getMessages()[1];
+  window.updateMessages!(JSON.stringify([row, reply]));
+  expect(harness.getMessages()[1]).toBe(accepted);
 });
 
 describe('native Codex opaque history pages', () => {
   it('restores the native thread name when the history page commits', () => {
     const harness = createHarness('s1');
+    harness.provider.current = 'codex';
     window.beginCodexHistoryPage?.(JSON.stringify({ pageId: 'named', sessionId: 's1', mode: 'replace' }));
     window.completeCodexHistoryPage?.(JSON.stringify({ pageId: 'named', sessionId: 's1', mode: 'replace', source: 'native',
       sessionTitle: 'Saved native title', cursor: null, hasMore: false, loadedMessageCount: 0 }));
@@ -203,6 +255,7 @@ describe('native Codex opaque history pages', () => {
   });
   it('merges overlap by identity and refuses a response for an obsolete cursor', () => {
     const harness = createHarness('s1');
+    harness.provider.current = 'codex';
     const row = (uuid: string): ClaudeMessage => ({ type: 'user', content: 'same text', raw: { uuid } });
     const deliver = (pageId: string, mode: 'replace' | 'prepend', ids: string[], requestCursor: string | null, cursor: string | null) => {
       window.beginCodexHistoryPage?.(JSON.stringify({ pageId, sessionId: 's1', mode }));
@@ -218,7 +271,7 @@ describe('native Codex opaque history pages', () => {
     expect(window.__codexHistoryPageInfo?.cursor).toBe('opaque:older');
   });
   it('closes the earlier-page loader once a full-thread reload holds the whole transcript', () => {
-    createHarness('s1');
+    createHarness('s1').provider.current = 'codex';
     window.beginCodexHistoryPage?.(JSON.stringify({ pageId: 'first', sessionId: 's1', mode: 'replace' }));
     window.completeCodexHistoryPage?.(JSON.stringify({ pageId: 'first', sessionId: 's1', mode: 'replace', source: 'native',
       cursor: 'opaque:older', hasMore: true, fromTurn: 0, toTurn: 0, totalTurns: 0, loadedMessageCount: 0 }));
@@ -279,11 +332,39 @@ describe('onInterTurnMessage', () => {
     expect(harness.getMessages()).toHaveLength(0);
   });
 
-  it('drops the event while a turn is streaming', () => {
+  it('drops delayed Claude follow-ups after switching provider with the same session id', () => {
+    const harness = createHarness('s1');
+    harness.isStreaming.current = true;
+    window.onInterTurnMessage?.(followUpPayload());
+    harness.provider.current = 'codex';
+    harness.isStreaming.current = false;
+    harness.flushInterTurnOutput();
+    window.onInterTurnMessage?.(followUpPayload());
+    expect(harness.getMessages()).toEqual([]);
+  });
+
+  it('rechecks the session before deduplicating deferred reports with the same uuid', () => {
+    const harness = createHarness('s1');
+    harness.isStreaming.current = true;
+    window.onInterTurnMessage?.(followUpPayload());
+    harness.session.current = 's2';
+    harness.isStreaming.current = false;
+    harness.flushInterTurnOutput();
+    expect(harness.getMessages()).toEqual([]);
+
+    window.onInterTurnMessage?.(followUpPayload({ sessionId: 's2' }));
+    expect(harness.getMessages().map(message => message.content)).toEqual(['Task report']);
+  });
+
+  it('appends a deferred follow-up after the foreground stream concludes', () => {
     const harness = createHarness('s1');
     harness.isStreaming.current = true;
     window.onInterTurnMessage?.(followUpPayload());
     expect(harness.getMessages()).toHaveLength(0);
+
+    harness.isStreaming.current = false;
+    harness.flushInterTurnOutput();
+    expect(harness.getMessages().map((message) => message.content)).toEqual(['Task report']);
   });
 
   it('drops the event during a session transition', () => {
@@ -374,6 +455,46 @@ describe('onInterTurnMessage', () => {
     expect(harness.getMessages()).toHaveLength(1);
     expect(harness.userPaused.current).toBe(true);
     expect(harness.isUserAtBottom.current).toBe(false);
+  });
+
+  it('keeps the follow-up busy through assistant completion until the runtime releases it', () => {
+    const harness = createHarness('s1');
+    const { result } = renderHook(() => useClaudeFollowUpActivity('claude', 's1'));
+    act(() => window.onClaudeFollowUpActivity?.('s1', 'true'));
+    expect(result.current).toBe(true);
+
+    act(() => {
+      window.onInterTurnMessage?.(followUpPayload());
+      window.onInterTurnMessage?.(JSON.stringify({
+        sessionId: 's1',
+        message: {
+          type: 'assistant',
+          uuid: 'terminal-uuid',
+          timestamp: '2026-11-10T00:01:00.000Z',
+          message: { role: 'assistant', stop_reason: 'end_turn', content: [] },
+        },
+      }));
+    });
+    expect(result.current).toBe(true);
+    expect(harness.getMessages()).toHaveLength(1);
+
+    act(() => window.onClaudeFollowUpActivity?.('s1', 'false'));
+    expect(result.current).toBe(false);
+  });
+
+  it('keeps native activity independent of message grouping and accepts its terminal during a transition', () => {
+    createHarness('s1');
+    const { result } = renderHook(() => useClaudeFollowUpActivity('claude', 's1'));
+    act(() => window.onClaudeFollowUpActivity?.('s1', 'true'));
+    act(() => window.onClaudeFollowUpActivity?.('another-session', 'false'));
+    expect(result.current).toBe(true);
+
+    act(() => window.__resetActiveInterTurnId?.());
+    expect(result.current).toBe(true);
+
+    window.__sessionTransitioning = true;
+    act(() => window.onClaudeFollowUpActivity?.('s1', 'false'));
+    expect(result.current).toBe(false);
   });
 });
 
@@ -555,6 +676,66 @@ describe('onInterTurnMessage increment folding', () => {
     expect(messages).toHaveLength(3);
     expect(messages[0].__turnId).not.toBe(messages[1].__turnId);
     expect(messages[1].__turnId).toBe(messages[2].__turnId);
+  });
+
+  it('keeps a follow-up closed when a terminal record or later increment updates an earlier row', () => {
+    const harness = createHarness('s1');
+    window.onInterTurnMessage?.(increment('a1', 'msg-a1', [{ type: 'text', text: 'First step' }]));
+    window.onInterTurnMessage?.(increment('a2', 'msg-a2', [{ type: 'text', text: 'Final step' }]));
+    const terminal = JSON.parse(increment('a3', 'msg-a1', []));
+    terminal.message.message.stop_reason = 'end_turn';
+    window.onInterTurnMessage?.(JSON.stringify(terminal));
+    const late = JSON.parse(increment('a4', 'msg-a1', [{ type: 'text', text: 'Late details' }]));
+    late.message.message.stop_reason = null;
+    window.onInterTurnMessage?.(JSON.stringify(late));
+    window.onInterTurnMessage?.(increment('b1', 'msg-b', [{ type: 'text', text: 'Another follow-up' }]));
+    const [first, second, next] = harness.getMessages();
+    expect(first.content).toContain('Late details');
+    expect(second.__turnId).toBe(first.__turnId);
+    expect(next.__turnId).not.toBe(first.__turnId);
+  });
+
+  it('keeps distinct text increments with the same length and prefix', () => {
+    const harness = createHarness('s1');
+    const prefix = 'c'.repeat(64);
+    window.onInterTurnMessage?.(increment('a1', 'msg-a', [{ type: 'text', text: prefix + '1' }]));
+    window.onInterTurnMessage?.(increment('a2', 'msg-a', [{ type: 'text', text: prefix + '2' }]));
+    expect(harness.getMessages()[0].content).toEqual(`${prefix}1\n${prefix}2`);
+  });
+
+  it('remembers both folded terminal receipts when the first one returns during a later follow-up', () => {
+    const harness = createHarness('s1');
+    const terminal = (uuid: string, id: string) => {
+      const record = JSON.parse(increment(uuid, id, []));
+      record.message.message.stop_reason = 'end_turn';
+      return JSON.stringify(record);
+    };
+    window.onInterTurnMessage?.(increment('a1', 'msg-a', [{ type: 'text', text: 'First report' }]));
+    const hidden = terminal('a2', 'msg-hidden');
+    window.onInterTurnMessage?.(hidden);
+    window.onInterTurnMessage?.(terminal('a3', 'msg-a'));
+    window.onInterTurnMessage?.(increment('b1', 'msg-b1', [{ type: 'text', text: 'Checking another report' }]));
+    window.onInterTurnMessage?.(hidden);
+    window.onInterTurnMessage?.(increment('b2', 'msg-b2', [{ type: 'text', text: 'Second report done' }]));
+    const [first, second, third] = harness.getMessages();
+    expect(first.__turnId).not.toBe(second.__turnId);
+    expect(second.__turnId).toBe(third.__turnId);
+  });
+
+  it('ignores a replayed hidden terminal after a backend snapshot replaces the row that received it', () => {
+    const harness = createHarness('s1');
+    const first = increment('a1', 'msg-a', [{ type: 'text', text: 'First report' }]);
+    window.onInterTurnMessage?.(first);
+    const terminal = JSON.parse(increment('a2', 'msg-hidden', []));
+    terminal.message.message.stop_reason = 'end_turn';
+    window.onInterTurnMessage?.(JSON.stringify(terminal));
+    window.updateMessages?.(JSON.stringify([{ type: 'assistant', content: 'First report', raw: JSON.parse(first).message }]));
+
+    window.onInterTurnMessage?.(increment('b1', 'msg-b1', [{ type: 'text', text: 'Checking' }]));
+    window.onInterTurnMessage?.(JSON.stringify(terminal));
+    window.onInterTurnMessage?.(increment('b2', 'msg-b2', [{ type: 'text', text: 'Done' }]));
+    const [, second, third] = harness.getMessages();
+    expect(second.__turnId).toBe(third.__turnId);
   });
 
   it.each([false, true])('separates independent follow-ups after end_turn (metadata-only: %s)', (metadataOnly) => {

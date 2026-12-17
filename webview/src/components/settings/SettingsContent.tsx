@@ -15,7 +15,6 @@ import {
   PromptsPanel,
   SkillsPanel,
   HooksPanel,
-  PetPanel,
   OtherPanel,
   CommunityPanel,
   type SettingsTabPanelProps,
@@ -43,7 +42,6 @@ const TAB_PANELS: Record<SettingsTab, ComponentType<SettingsTabPanelProps>> = {
   prompts: PromptsPanel,
   skills: SkillsPanel,
   hooks: HooksPanel,
-  pet: PetPanel,
   other: OtherPanel,
   community: CommunityPanel,
 };
@@ -63,7 +61,7 @@ interface SettingsContentProps {
 
 // Content area — mount only the active tab.
 // Previously every tab stayed mounted under display:none, which made
-// Settings open cost ~all sections (MCP/Skills/TokenTracker/…) at once.
+// Settings open cost ~all sections (MCP/Skills/Usage/…) at once.
 const SettingsContent = ({
   currentTab,
   currentProvider,
@@ -78,7 +76,7 @@ const SettingsContent = ({
 }: SettingsContentProps) => {
   const ActivePanel = TAB_PANELS[currentTab];
   return (
-    <div className={`${styles.settingsContent} ${currentTab === 'providers' ? styles.providerSettingsContent : ''}`}>
+    <div className={`${styles.settingsContent} ${currentTab === 'usage' ? styles.usageContent : ''} ${currentTab === 'providers' ? styles.providerSettingsContent : ''}`}>
       <ActivePanel
         currentProvider={currentProvider}
         initialProviderSubTab={initialProviderSubTab}

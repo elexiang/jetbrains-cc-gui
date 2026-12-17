@@ -10,12 +10,26 @@ import {
   getClaudeSettingsDisplayPath,
   getExistingClaudeProjectSessionFilePath
 } from '../../utils/path-utils.js';
-import { loadClaudeSettings } from '../../config/api-config.js';
+import { buildCliEnv, loadClaudeSettings } from '../../config/api-config.js';
 
 // SDK cache (module-internal, accessed via ensure* functions)
 let claudeSdk = null;
 let anthropicSdk = null;
 let bedrockSdk = null;
+
+/**
+ * A cold or resumed CLI can hold the first prompt until the slowest MCP
+ * server connects (30s by default). Limit only the initial wait so pending
+ * servers can still connect in the background under their own MCP_TIMEOUT.
+ */
+export function buildClaudeChatEnv(childEnv, settingsEnv) {
+  const env = childEnv ?? buildCliEnv();
+  return {
+    ...env,
+    CLAUDE_CODE_MCP_STARTUP_WAIT_MS: settingsEnv?.CLAUDE_CODE_MCP_STARTUP_WAIT_MS
+      ?? env.CLAUDE_CODE_MCP_STARTUP_WAIT_MS ?? '1000',
+  };
+}
 
 /**
  * Ensure Claude SDK is loaded
@@ -98,6 +112,25 @@ export function isRetryableError(error) {
 export function isNoConversationFoundError(error) {
   const msg = error?.message || String(error);
   return msg.includes('No conversation found with session ID');
+}
+
+/**
+ * Restore the transcript flag omitted from synthetic summary rows by the SDK.
+ * Do this before routing user messages because summaries can quote protocol tags.
+ */
+export function normalizeSdkCompactSummary(msg) {
+  if (msg?.type !== 'user' || msg.isCompactSummary === true
+    || (msg.isSynthetic !== true && msg.isVisibleInTranscriptOnly !== true)) {
+    return msg;
+  }
+  const content = msg.message?.content ?? msg.content;
+  const text = Array.isArray(content)
+    ? content.find(block => block?.type === 'text' && typeof block.text === 'string' && block.text.trim())?.text
+    : content;
+  if (typeof text === 'string' && text.trimStart().startsWith('This session is being continued from a previous conversation')) {
+    return { ...msg, isCompactSummary: true };
+  }
+  return msg;
 }
 
 /**

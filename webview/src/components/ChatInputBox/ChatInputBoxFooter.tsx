@@ -28,6 +28,7 @@ export function ChatInputBoxFooter({
   disabled,
   hasInputContent,
   isLoading,
+  backgroundStopLabel,
   isEnhancing,
   selectedModel,
   permissionMode,
@@ -75,6 +76,7 @@ export function ChatInputBoxFooter({
   disabled: boolean;
   hasInputContent: boolean;
   isLoading: boolean;
+  backgroundStopLabel?: string;
   isEnhancing: boolean;
   selectedModel: string;
   permissionMode: PermissionMode;
@@ -140,6 +142,7 @@ export function ChatInputBoxFooter({
         disabled={disabled || isLoading || codexContextWindowSaving}
         hasInputContent={hasInputContent}
         isLoading={isLoading}
+        backgroundStopLabel={backgroundStopLabel}
         isEnhancing={isEnhancing}
         selectedModel={selectedModel}
         permissionMode={permissionMode}

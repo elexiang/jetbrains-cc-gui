@@ -16,14 +16,14 @@ const wrapped = (name: string, args: Record<string, unknown>, server = 'jetbrain
 const blocksOf = (message: ClaudeMessage): ClaudeContentBlock[] =>
   (message.raw as { content?: ClaudeContentBlock[] }).content ?? [];
 
-function ledger(calls: Call[], result: 'ok' | 'error' | 'pending' = 'ok') {
+function ledger(calls: Call[], result: 'ok' | 'error' | 'pending' = 'ok', resultContent: string = result) {
   const messages = [{
     type: 'assistant',
     content: '',
     raw: { role: 'assistant', content: calls.map(call => ({ type: 'tool_use', ...call })) },
   } as ClaudeMessage];
   const findToolResult = (id?: string) => (result === 'pending' ? null : {
-    type: 'tool_result', tool_use_id: id, is_error: result === 'error', content: result,
+    type: 'tool_result', tool_use_id: id, is_error: result === 'error', content: resultContent,
   } as ToolResultBlock);
   return renderHook(() => useFileChanges({ messages, getContentBlocks: blocksOf, findToolResult })).result.current;
 }
@@ -121,6 +121,22 @@ describe('useFileChanges with MCP file tools', () => {
       expect(file.operations[0]).toMatchObject({ fileChangeKind: 'update', oldString: 'before\nkeep', newString: 'after\nkeep' });
     });
 
+    it('does not accept an MCP argument as a completion receipt', () => {
+      const call = wrapped('apply_patch', { input: PATCH, status: 'completed', projectPath: '/proj' });
+      expect(ledger([call], 'pending')).toEqual([]);
+    });
+
+    it('relies on the receipt for flat MCP calls even when arguments include a status', () => {
+      const call = { id: 'flat', name: 'functions.mcp__jetbrains__apply_patch',
+        input: { patch: PATCH, status: 'completed', projectPath: '/proj' } };
+      expect(ledger([call], 'pending')).toEqual([]);
+      expect(ledger([{ ...call, input: { ...call.input, status: 'failed' } }])).toHaveLength(1);
+    });
+
+    it('keeps bare dry-run patches out of undo just like wrapped previews', () => {
+      expect(ledger([{ id: 'preview', name: 'apply_patch', input: { patch: PATCH, dryRun: true } }])).toEqual([]);
+    });
+
     it('keeps a relative path when the call names no project, and refuses its undo', () => {
       const [file] = ledger([wrapped('apply_patch', { input: PATCH })]);
       expect(file.filePath).toBe('src/a.ts');
@@ -203,11 +219,11 @@ describe('useFileChanges with MCP file tools', () => {
     expect(ledger([edit])[0].filePath).toBe('/a.ts');
   });
 
-  it('keeps a whole-file write outside MCP undoable as before', () => {
+  it('keeps a confirmed Claude file creation outside MCP undoable', () => {
     const write = { id: 'write', name: 'Write', input: { file_path: '/a.ts', content: 'x' } };
-    const [file] = ledger([write]);
+    const [file] = ledger([write], 'ok', 'File created successfully at: /a.ts');
     expect(file.status).toBe('A');
     expect(file.operations[0].oldStringKnown).toBeUndefined();
-    expect(file.operations[0].fileChangeKind).toBeUndefined();
+    expect(file.operations[0].fileChangeKind).toBe('add');
   });
 });

@@ -1,3 +1,4 @@
+import { useModelConfigToggles } from '../../../contexts/ModelConfigTogglesContext';
 import { useMemo, useRef } from 'react';
 import { AVAILABLE_MODELS } from '../types';
 import type { ModelInfo } from '../types';
@@ -5,7 +6,7 @@ import { geminiDropdownGroupOfFor } from '../geminiCatalog';
 import { ProviderModelIcon } from '../../shared/ProviderModelIcon';
 import { MODEL_ID_TO_MAPPING_KEY, resolveModelIdForIcon } from '../modelLabelUtils';
 import { ModelDropdownContent } from './ModelDropdownContent';
-import { ModelConfigUltracodeRow } from './ModelConfigUltracodeRow';
+import { ModelConfigToggleRow } from './ModelConfigToggleRow';
 import { useModelSelectState } from './useModelSelectState';
 import {
   useModelDropdownLayout,
@@ -26,6 +27,7 @@ interface ModelSelectProps {
   /** Set when the CLI model catalog fetch failed (or timed out); row offers retry. */
   error?: string | null;
   /** Retries the CLI model catalog fetch for the current provider. */
+  onOpen?: () => void;
   onRetry?: () => void;
   onAddModel?: () => void;
   longContextEnabled?: boolean;
@@ -53,6 +55,7 @@ export const ModelSelect = ({
   currentProvider = 'claude',
   loading = false,
   error = null,
+  onOpen,
   onRetry,
   onAddModel,
   longContextEnabled = true,
@@ -134,6 +137,7 @@ export const ModelSelect = ({
     setSearchQuery,
     setPinnedIds,
   });
+  const { geminiSandbox = false, onGeminiSandboxChange } = useModelConfigToggles();
   useModelSelectOutsideClick({ embedded, isOpen, buttonRef, dropdownRef, resetSearchAndClose });
 
   /**
@@ -198,9 +202,27 @@ export const ModelSelect = ({
       onLongContextChange={onLongContextChange}
       onAddModelClick={onAddModel ? handleAddModel : undefined}
     >
-      {currentProvider === 'claude' && onClaudeUltracodeChange && (
-        <ModelConfigUltracodeRow visible enabled={claudeUltracode} onChange={onClaudeUltracodeChange} />
-      )}
+      <ModelConfigToggleRow
+        visible={!inline && currentProvider === 'claude' && !!onClaudeUltracodeChange}
+        enabled={claudeUltracode}
+        testId="model-config-option-ultracode"
+        label={t('modelConfig.ultracode.label', { defaultValue: 'Ultracode' })}
+        description={t('modelConfig.ultracode.description', {
+          defaultValue: 'Native Claude workflow with automatic task delegation. Keeps your selected effort.',
+        })}
+        onChange={onClaudeUltracodeChange}
+      />
+
+      <ModelConfigToggleRow
+        visible={!inline && currentProvider === 'gemini' && !!onGeminiSandboxChange}
+        enabled={geminiSandbox}
+        testId="model-config-option-gemini-sandbox"
+        label={t('modelConfig.geminiSandbox.label', { defaultValue: 'Sandbox' })}
+        description={t('modelConfig.geminiSandbox.description', {
+          defaultValue: 'Run Gemini CLI commands inside the terminal sandbox (--sandbox). Applies on the next turn.',
+        })}
+        onChange={onGeminiSandboxChange}
+      />
     </ModelDropdownContent>
   );
 
@@ -213,7 +235,10 @@ export const ModelSelect = ({
       <button
         ref={buttonRef}
         className="selector-button"
-        onClick={handleToggle}
+        onClick={(event) => {
+          if (!isOpen) onOpen?.();
+          handleToggle(event);
+        }}
         data-testid="model-select-trigger"
         title={t('chat.currentModel', { model: getModelLabel(currentModel, true) })}
       >

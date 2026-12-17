@@ -11,6 +11,125 @@ import {
 } from '../components/ChatInputBox/utils/quoteRegistry';
 
 describe('useMessageQueue', () => {
+  it.each(['direct', 'queued'])('requires explicit retry after a %s bridge refusal even if the model changes', origin => {
+    const onExecute = vi.fn(() => 'refused' as 'refused' | 'started');
+    const { result, rerender } = renderHook(({ isLoading, retryKey }) => useMessageQueue({
+      isLoading, retryKey, onExecute,
+    }), { initialProps: { isLoading: false, retryKey: 'model-a' } });
+    act(() => { result.current.enqueue('keep me', undefined, origin === 'direct' ? 'refused' : undefined); });
+    expect(onExecute).toHaveBeenCalledTimes(origin === 'direct' ? 0 : 1);
+    const [queued] = result.current.queue;
+    onExecute.mockClear().mockReturnValue('started');
+    rerender({ isLoading: true, retryKey: 'model-a' });
+    rerender({ isLoading: false, retryKey: 'model-b' });
+    expect(onExecute).not.toHaveBeenCalled();
+    expect(result.current.queue).toEqual([queued]);
+    act(() => { result.current.prioritizeForSend(queued.id); });
+    expect(onExecute).toHaveBeenCalledOnce();
+    expect(result.current.queue).toEqual([]);
+  });
+
+  it('drains later queued sends after another turn without replaying a refused direct send', () => {
+    const onExecute = vi.fn(() => 'started' as const);
+    const { result, rerender } = renderHook(({ busy, retryKey }) => useMessageQueue({
+      isLoading: busy, onExecute, retryKey,
+    }), { initialProps: { busy: false, retryKey: 1 } });
+    act(() => result.current.enqueue('refused', undefined, { retryKey: 1 }));
+    expect(onExecute).not.toHaveBeenCalled();
+
+    rerender({ busy: true, retryKey: 1 });
+    act(() => result.current.enqueue('queued during the next turn'));
+    rerender({ busy: false, retryKey: 1 });
+    expect(onExecute).toHaveBeenCalledExactlyOnceWith('queued during the next turn', undefined);
+    expect(result.current.queue.map(item => item.content)).toEqual(['refused']);
+
+    rerender({ busy: true, retryKey: 2 });
+    rerender({ busy: false, retryKey: 2 });
+    expect(onExecute).toHaveBeenLastCalledWith('refused', undefined);
+    expect(result.current.queue).toEqual([]);
+  });
+
+  it('keeps a refused direct send for editing once a newer direct send started', () => {
+    const onExecute = vi.fn(() => 'started' as const);
+    const { result, rerender } = renderHook(({ busy, retryKey }) => useMessageQueue({
+      isLoading: busy, onExecute, retryKey,
+    }), { initialProps: { busy: false, retryKey: 1 } });
+    act(() => {
+      result.current.enqueue('refused', undefined, { retryKey: 1 });
+      result.current.noteDirectSend();
+    });
+    rerender({ busy: true, retryKey: 1 });
+    act(() => result.current.enqueue('queued behind the newer turn'));
+    rerender({ busy: false, retryKey: 2 });
+    expect(onExecute).toHaveBeenCalledExactlyOnceWith('queued behind the newer turn', undefined);
+    rerender({ busy: true, retryKey: 3 });
+    rerender({ busy: false, retryKey: 4 });
+    expect(onExecute).toHaveBeenCalledOnce();
+    const id = result.current.queue[0].id;
+    act(() => { expect(result.current.dequeueForEdit(id)?.content).toBe('refused'); });
+    expect(result.current.queue).toEqual([]);
+  });
+
+  it('pauses a direct send again if the retry is refused under the new readiness key', () => {
+    const onExecute = vi.fn(() => 'blocked' as const);
+    const { result, rerender } = renderHook(({ busy, retryKey }) => useMessageQueue({
+      isLoading: busy, onExecute, retryKey,
+    }), { initialProps: { busy: false, retryKey: 1 } });
+    act(() => result.current.enqueue('refused', undefined, { retryKey: 1 }));
+    rerender({ busy: false, retryKey: 2 });
+    rerender({ busy: true, retryKey: 2 });
+    rerender({ busy: false, retryKey: 2 });
+    expect(onExecute).toHaveBeenCalledOnce();
+  });
+
+  // All six orders of a refused direct send, a local command and a model
+  // turn. Editing takes ownership before dispatch, even during a stale drag.
+  it.each([
+    ['refused', 'local', 'turn'], ['refused', 'turn', 'local'],
+    ['local', 'refused', 'turn'], ['local', 'turn', 'refused'],
+    ['turn', 'refused', 'local'], ['turn', 'local', 'refused'],
+  ])('drains eligible work in order across retries and edits (%s, %s, %s)', (...order) => {
+    for (const edit of [undefined, ...order]) {
+      for (const retryKey of [0, 1]) {
+        const trace = JSON.stringify({ order, edit, retryKey });
+        const attempts: string[] = [];
+        const onExecute = (content: string) => {
+          attempts.push(content);
+          return content === 'refused' ? 'blocked' : content === 'local' ? 'handled' : 'started';
+        };
+        const { result, rerender, unmount } = renderHook(
+          props => useMessageQueue({ ...props, onExecute }),
+          { initialProps: { isLoading: false, retryKey: 0 } },
+        );
+        const ids: Record<string, string> = {};
+        act(() => { ids.refused = result.current.enqueue('refused', undefined, { retryKey: 0 }); });
+        rerender({ isLoading: true, retryKey: 0 });
+        act(() => {
+          ids.local = result.current.enqueue('local');
+          ids.turn = result.current.enqueue('turn');
+          if (edit) expect(result.current.dequeueForEdit(ids[edit])?.content, trace).toBe(edit);
+          result.current.reorder(order.map(name => ids[name]));
+        });
+        expect(attempts, trace).toEqual([]);
+        const remaining = order.filter(name => name !== edit);
+        const eligible = remaining.filter(name => name !== 'refused' || retryKey === 1);
+        const turn = eligible.indexOf('turn');
+        const firstIdle = turn < 0 ? eligible : eligible.slice(0, turn + 1);
+        rerender({ isLoading: false, retryKey });
+        expect(attempts, trace).toEqual(firstIdle);
+
+        // An extra render cannot start a second turn or retry a refusal.
+        act(() => result.current.reorder(order.map(name => ids[name])));
+        expect(attempts, trace).toEqual(firstIdle);
+        rerender({ isLoading: true, retryKey });
+        rerender({ isLoading: false, retryKey });
+        expect(attempts, trace).toEqual(eligible);
+        expect(result.current.queue.map(item => item.id), trace).toEqual(edit === 'refused' ? [] : [ids.refused]);
+        unmount();
+      }
+    }
+  });
+
   it('retains the full queued item when dispatch refuses it, and retries only after readiness changes', () => {
     const attachment: Attachment = { id: 'held', fileName: 'held.txt', mediaType: 'text/plain', data: 'aGk=' };
     const onExecute = vi.fn(() => 'blocked' as 'blocked' | 'started');
@@ -26,6 +145,50 @@ describe('useMessageQueue', () => {
     onExecute.mockReturnValue('started');
     rerender({ ready: true });
     expect(onExecute).toHaveBeenCalledTimes(2);
+    expect(result.current.queue).toEqual([]);
+  });
+
+  it('does not retry a blocked queue head just because another item moved ahead of it', () => {
+    const attempts: string[] = [];
+    const { result, rerender } = renderHook(({ retryKey }) => useMessageQueue({
+      isLoading: false, retryKey,
+      onExecute: content => {
+        attempts.push(content);
+        return content === 'local' ? 'handled' : 'blocked';
+      },
+    }), { initialProps: { retryKey: 0 } });
+    act(() => {
+      result.current.enqueue('first');
+      result.current.enqueue('second');
+      result.current.enqueue('local');
+    });
+    const [first, second, local] = result.current.queue;
+    act(() => result.current.reorder([second.id, first.id]));
+    act(() => result.current.reorder([local.id, first.id]));
+    expect(attempts).toEqual(['first', 'second', 'local']);
+    expect(result.current.queue).toEqual([first, second]);
+    rerender({ retryKey: 1 });
+    expect(attempts).toEqual(['first', 'second', 'local', 'first']);
+  });
+
+  it('never dispatches the old tail when a refused retry replaces the queue', () => {
+    const attempts: string[] = [];
+    const { result, rerender } = renderHook(({ isLoading, retryKey }) => useMessageQueue({
+      isLoading, retryKey,
+      onExecute: content => {
+        attempts.push(content);
+        if (content !== 'refused') return 'started';
+        result.current.clearQueue();
+        result.current.enqueue('new session');
+        return 'blocked';
+      },
+    }), { initialProps: { isLoading: true, retryKey: 0 } });
+    act(() => {
+      result.current.enqueue('refused', undefined, { retryKey: 0 });
+      result.current.enqueue('old session');
+    });
+    rerender({ isLoading: false, retryKey: 1 });
+    expect(attempts).toEqual(['refused', 'new session']);
     expect(result.current.queue).toEqual([]);
   });
 
@@ -430,5 +593,166 @@ describe('useMessageQueue', () => {
 
     expect(quoted.quotes).toEqual({ [id]: 'quoted line' });
     expect(plain).not.toHaveProperty('quotes');
+  });
+
+  it('dispatches only the queued row when the queue holds all four states', () => {
+    const { result, onExecute } = renderQueue(true);
+    let ids: string[] = [];
+
+    act(() => {
+      ids = [
+        result.current.queueApi.enqueue('queued row'),
+        result.current.queueApi.enqueue('steering row'),
+        result.current.queueApi.enqueue('steered row'),
+        result.current.queueApi.enqueue('failed row'),
+      ];
+    });
+    act(() => {
+      result.current.queueApi.markSteering(ids[1]);
+      result.current.queueApi.markSteered(ids[2]);
+      result.current.queueApi.markSteeredFailed(ids[3]);
+    });
+
+    // A delivered steer row is removed entirely — the message already lives
+    // in the conversation. Only the steering / failed rows remain in the queue.
+    expect(result.current.queueApi.queue.map(item => item.status)).toEqual([
+      undefined, 'steering', 'steered-failed',
+    ]);
+    expect(result.current.queueApi.isSteering(ids[1])).toBe(true);
+    expect(result.current.queueApi.isSteering(ids[0])).toBe(false);
+
+    act(() => {
+      result.current.setLoading(false);
+    });
+
+    // No settled row may auto-send; the delivered row is gone from the queue.
+    expect(onExecute).toHaveBeenCalledExactlyOnceWith('queued row', undefined);
+    expect(result.current.queueApi.queue.map(item => item.content)).toEqual([
+      'steering row', 'failed row',
+    ]);
+  });
+
+  it('refuses to prioritize a steering or settled row for Send now', () => {
+    const { result, onExecute } = renderQueue(true);
+    let ids: string[] = [];
+    act(() => {
+      ids = [result.current.queueApi.enqueue('in the turn'), result.current.queueApi.enqueue('waiting')];
+    });
+    act(() => { result.current.queueApi.markSteering(ids[0]); });
+    let prioritized = true;
+    act(() => { prioritized = result.current.queueApi.prioritizeForSend(ids[0]); });
+    expect(prioritized).toBe(false);
+    act(() => { result.current.queueApi.markSteeredFailed(ids[0]); });
+    act(() => { prioritized = result.current.queueApi.prioritizeForSend(ids[0]); });
+    expect(prioritized).toBe(false);
+    act(() => { result.current.setLoading(false); });
+    expect(onExecute).toHaveBeenCalledExactlyOnceWith('waiting', undefined);
+  });
+
+  it('keeps a non-queued row at its original index when the rest are reordered', () => {
+    const { result } = renderQueue(true);
+
+    act(() => {
+      result.current.queueApi.enqueue('A');
+      result.current.queueApi.enqueue('B');
+      result.current.queueApi.enqueue('C');
+    });
+    const [a, b, c] = result.current.queueApi.queue;
+    act(() => {
+      result.current.queueApi.markSteering(a.id);
+    });
+    // The drag only reports the draggable ids; A is pinned and must stay at 0.
+    act(() => {
+      result.current.queueApi.reorder([c.id, b.id]);
+    });
+
+    expect(result.current.queueApi.queue.map(item => item.content)).toEqual(['A', 'C', 'B']);
+    expect(result.current.queueApi.queue.findIndex(item => item.id === a.id)).toBe(0);
+  });
+
+  it('requeues a steered-failed row in place so the dispatcher can pick it up', () => {
+    const { result, onExecute } = renderQueue(true);
+    const attachment: Attachment = { id: 'att-1', fileName: 'notes.txt', mediaType: 'text/plain', data: 'aGk=' };
+    let failedId = '';
+
+    act(() => {
+      result.current.queueApi.enqueue('first');
+      failedId = result.current.queueApi.enqueue('undelivered', [attachment]);
+      result.current.queueApi.enqueue('third');
+    });
+    act(() => {
+      result.current.queueApi.markSteering(failedId);
+      result.current.queueApi.markSteeredFailed(failedId);
+    });
+
+    act(() => {
+      result.current.queueApi.requeue(failedId);
+    });
+
+    const requeued = result.current.queueApi.queue[1];
+    expect(requeued.id).toBe(failedId);
+    expect(requeued.status).toBeUndefined();
+    expect(requeued.attachments).toEqual([attachment]);
+
+    act(() => {
+      result.current.setLoading(false);
+    });
+    // It keeps its place, so the older queued row dispatches first.
+    expect(onExecute).toHaveBeenCalledExactlyOnceWith('first', undefined);
+
+    act(() => {
+      result.current.setLoading(false);
+    });
+    expect(onExecute).toHaveBeenLastCalledWith('undelivered', [attachment]);
+    expect(result.current.queueApi.queue.map(item => item.content)).toEqual(['third']);
+  });
+
+  it('requeue ignores rows that are not steered-failed', () => {
+    const { result } = renderQueue(true);
+    let steeringId = '';
+
+    act(() => {
+      steeringId = result.current.queueApi.enqueue('in flight');
+    });
+    act(() => {
+      result.current.queueApi.markSteering(steeringId);
+    });
+    act(() => {
+      result.current.queueApi.requeue(steeringId);
+    });
+
+    expect(result.current.queueApi.queue[0].status).toBe('steering');
+  });
+
+  it('restore clears a rejected row in place and re-inserts a missing one at the head', () => {
+    const { result } = renderQueue(true);
+    let firstId = '';
+
+    act(() => {
+      firstId = result.current.queueApi.enqueue('rejected');
+      result.current.queueApi.enqueue('second');
+    });
+    act(() => {
+      result.current.queueApi.markSteering(firstId);
+    });
+    act(() => {
+      result.current.queueApi.restore({ ...result.current.queueApi.queue[0] });
+    });
+    expect(result.current.queueApi.queue.map(item => item.content)).toEqual(['rejected', 'second']);
+    expect(result.current.queueApi.queue[0].status).toBeUndefined();
+    expect(result.current.queueApi.isSteering(firstId)).toBe(false);
+
+    // A receipt can outlive its row (e.g. the queue was cleared); the copy is
+    // re-inserted instead of the message being dropped.
+    act(() => {
+      result.current.queueApi.clearQueue();
+    });
+    act(() => {
+      result.current.queueApi.restore({
+        id: 'gone', content: 'outlived', queuedAt: 1, status: 'steering',
+      });
+    });
+    expect(result.current.queueApi.queue.map(item => item.content)).toEqual(['outlived']);
+    expect(result.current.queueApi.queue[0].status).toBeUndefined();
   });
 });

@@ -5,6 +5,7 @@ import com.github.claudecodegui.handler.PermissionHandler;
 import com.github.claudecodegui.handler.SettingsHandler;
 import com.github.claudecodegui.handler.core.HandlerContext;
 import com.github.claudecodegui.provider.ClaudeContextWindowOverrideProvider;
+import com.github.claudecodegui.provider.claude.ClaudeSDKBridge;
 import com.github.claudecodegui.provider.common.BaseSDKBridge;
 import com.github.claudecodegui.provider.grok.GrokSDKBridge;
 import com.github.claudecodegui.session.ClaudeSession;
@@ -27,6 +28,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -74,7 +76,7 @@ public class ChatWindowDelegateTest {
 
         assertBackendTabStateAppliedOnceBeforeReplay(calls);
         assertTrue(calls.contains("onStreamEnd"));
-        assertTrue(calls.indexOf("onStreamEnd") < calls.indexOf("showLoading"));
+        assertTrue(calls.indexOf("onStreamEnd") < calls.indexOf("showLoading:false"));
         assertTrue(calls.contains("window.onTabActivated"));
         assertFalse(calls.contains("setFrontendReady"));
     }
@@ -88,7 +90,63 @@ public class ChatWindowDelegateTest {
         delegate.handleRemoteTransportResumed();
 
         assertTrue(calls.contains("onStreamStart"));
+        assertTrue(calls.contains("showThinkingStatus:true"));
         assertFalse(calls.contains("onStreamEnd"));
+    }
+
+    /** The replay boundary follows the flushed deltas and carries the new snapshot sequence. */
+    @Test
+    public void replayFlushesPendingStreamingDeltasBeforeStreamStart() {
+        List<String> calls = new ArrayList<>();
+        ClaudeSDKBridge bridge = new ClaudeSDKBridge() {
+            @Override
+            public void replayFollowUpActivity(String sessionId, String runtimeSessionEpoch, Consumer<Boolean> enqueue) {
+                // Follow-up activity is independent of the transcript replay boundary.
+            }
+        };
+        ChatWindowDelegate delegate = createFrontendReadyDelegate(true, false, calls, true, true, bridge);
+
+        delegate.handleFrontendReady();
+
+        int flushIndex = calls.indexOf("flushPendingStreamingDeltasForReplay");
+        int streamStartIndex = calls.indexOf("onStreamStart");
+        assertTrue(flushIndex >= 0);
+        assertTrue(streamStartIndex > flushIndex);
+    }
+
+    /** A reloaded page keeps the stop control even when the turn's loading flag already cleared. */
+    @Test
+    public void replayKeepsLoadingAssertedWhileAStreamIsStillActive() {
+        List<String> calls = new ArrayList<>();
+        ClaudeSDKBridge bridge = new ClaudeSDKBridge() {
+            @Override
+            public void replayFollowUpActivity(String sessionId, String runtimeSessionEpoch, Consumer<Boolean> enqueue) {
+                // Follow-up activity is independent of the transcript replay boundary.
+            }
+        };
+        // streaming=true with loading=false reproduces a turn whose loading was cleared early.
+        ChatWindowDelegate delegate = createFrontendReadyDelegate(true, false, calls, true, false, bridge);
+
+        delegate.handleFrontendReady();
+
+        List<String> loadingCalls = calls.stream()
+                .filter(call -> call.startsWith("showLoading:"))
+                .toList();
+        assertFalse(loadingCalls.isEmpty());
+        assertEquals("showLoading:true", loadingCalls.get(loadingCalls.size() - 1));
+    }
+
+    /** A replay without an active stream publishes the authoritative loading state. */
+    @Test
+    public void replayResetsLoadingWhenTheTurnIsSettled() {
+        List<String> calls = new ArrayList<>();
+        ChatWindowDelegate delegate = createFrontendReadyDelegate(true, false, calls, false, false);
+
+        delegate.handleFrontendReady();
+
+        assertTrue(calls.contains("showThinkingStatus:false"));
+        assertTrue(calls.contains("showLoading:false"));
+        assertTrue(calls.indexOf("showThinkingStatus:false") < calls.indexOf("showLoading:false"));
     }
 
     /** A pending SDK start is loading even before the first streaming event arrives. */
@@ -107,14 +165,43 @@ public class ChatWindowDelegateTest {
         assertTrue(calls.isEmpty());
     }
 
+    /** Recovery replays native activity after publishing the owning session's ID. */
+    @Test
+    public void recoveredPageReplaysFollowUpForTheBoundClaudeSession() {
+        List<String> calls = new ArrayList<>();
+        ClaudeSDKBridge bridge = new ClaudeSDKBridge() {
+            /** Supplies the same active state a still-running daemon would return. */
+            @Override
+            public void replayFollowUpActivity(String sessionId, String runtimeSessionEpoch, Consumer<Boolean> enqueue) {
+                assertEquals("running-follow-up", sessionId);
+                assertFalse(runtimeSessionEpoch.isBlank());
+                enqueue.accept(true);
+            }
+        };
+
+        createFrontendReadyDelegate(true, false, calls, false, false, bridge).handleFrontendReady();
+
+        assertTrue(calls.contains("setSessionId"));
+        assertTrue(calls.indexOf("onClaudeFollowUpActivity:true") > calls.indexOf("setSessionId"));
+    }
+
     /** Verifies that recovery serializes the complete authoritative Session selection state. */
     @Test
     public void recoverySnapshotPreservesNativeWorkflowEnableAndDisable() {
         for (boolean enabled : new boolean[]{true, false}) {
             JsonObject state = JsonParser.parseString(ChatWindowDelegate.buildBackendTabStateJson(
-                    "claude", "claude-sonnet-5", "default", "high", null, enabled)).getAsJsonObject();
+                    "claude", "claude-sonnet-5", "default", "high", null, enabled, null)).getAsJsonObject();
             assertEquals(enabled, state.get("claudeUltracode").getAsBoolean());
             assertEquals("high", state.get("reasoningEffort").getAsString());
+        }
+    }
+
+    @Test
+    public void recoverySnapshotPreservesGeminiSandboxEnableAndDisable() {
+        for (boolean enabled : new boolean[]{true, false}) {
+            JsonObject state = JsonParser.parseString(ChatWindowDelegate.buildBackendTabStateJson(
+                    "gemini", "auto", "plan", null, null, false, enabled)).getAsJsonObject();
+            assertEquals(enabled, state.get("geminiSandbox").getAsBoolean());
         }
     }
 
@@ -134,6 +221,7 @@ public class ChatWindowDelegateTest {
         assertEquals("bypassPermissions", state.get("permissionMode").getAsString());
         assertEquals("high", state.get("reasoningEffort").getAsString());
         assertEquals("fast", state.get("codexFastMode").getAsString());
+        assertFalse(state.has("geminiSandbox"));
     }
 
     /** Recovery uses the same provider resolvers as a live turn, e.g. the window OMP declared. */
@@ -227,7 +315,7 @@ public class ChatWindowDelegateTest {
         delegate.handleFrontendReady();
 
         assertFalse(javaScriptCalls.contains("window.applyBackendTabState"));
-        assertTrue(javaScriptCalls.contains("showLoading"));
+        assertTrue(javaScriptCalls.contains("showLoading:false"));
     }
 
     /**
@@ -262,7 +350,7 @@ public class ChatWindowDelegateTest {
 
     private static void assertBackendTabStateAppliedOnceBeforeReplay(List<String> javaScriptCalls) {
         int snapshotIndex = javaScriptCalls.indexOf("window.applyBackendTabState");
-        int replayIndex = javaScriptCalls.indexOf("showLoading");
+        int replayIndex = javaScriptCalls.indexOf("showLoading:false");
         assertEquals(1, Collections.frequency(javaScriptCalls, "window.applyBackendTabState"));
         assertTrue(snapshotIndex >= 0);
         assertTrue(replayIndex >= 0);
@@ -315,10 +403,29 @@ public class ChatWindowDelegateTest {
             boolean streaming,
             boolean loading
     ) {
+        return createFrontendReadyDelegate(runtimeRecovery, frontendAlreadyReady, javaScriptCalls, streaming, loading, null);
+    }
+
+    private static ChatWindowDelegate createFrontendReadyDelegate(
+            boolean runtimeRecovery,
+            boolean frontendAlreadyReady,
+            List<String> javaScriptCalls,
+            boolean streaming,
+            boolean loading,
+            ClaudeSDKBridge claudeBridge
+    ) {
         ClaudeSession session = new ClaudeSession(null, null, null, null);
-        session.setProvider("codex");
-        session.setModel("gpt-5.6-sol");
+        if (claudeBridge == null) {
+            session.setProvider("codex");
+            session.setModel("gpt-5.6-sol");
+        } else {
+            session.setProvider("claude");
+            session.getState().setSessionId("running-follow-up");
+        }
         session.getState().setLoading(loading);
+        if (streaming) {
+            session.getState().addMessage(new ClaudeSession.Message(ClaudeSession.Message.Type.ASSISTANT, "A🧩"));
+        }
 
         WebviewWatchdog watchdog = new WebviewWatchdog(
                 new JPanel(),
@@ -353,9 +460,7 @@ public class ChatWindowDelegateTest {
                         }
                 );
         StreamMessageCoalescer coalescer = new StreamMessageCoalescer(coalescerTarget);
-        if (streaming) {
-            coalescer.onStreamStart();
-        }
+        long streamId = streaming ? coalescer.onStreamStart() : 0;
         // handleFrontendReady replays pending dialogs through the host's permission
         // handler, so the double needs a real (empty) one rather than a null.
         PermissionHandler permissionHandler = new PermissionHandler(new HandlerContext(
@@ -378,6 +483,8 @@ public class ChatWindowDelegateTest {
                             switch (method.getName()) {
                                 case "getSession":
                                     return session;
+                                case "getClaudeSDKBridge":
+                                    return claudeBridge;
                                 case "getWebviewWatchdog":
                                     return watchdog;
                                 case "getSessionLifecycleManager":
@@ -394,8 +501,29 @@ public class ChatWindowDelegateTest {
                                     javaScriptCalls.add("setFrontendReady");
                                     return null;
                                 case "callJavaScript":
-                                    javaScriptCalls.add((String) args[0]);
+                                    String function = (String) args[0];
+                                    String[] jsArgs = (String[]) args[1];
+                                    if ("onStreamStart".equals(function)) {
+                                        assertEquals("replay", jsArgs[0]);
+                                        assertTrue(Long.parseLong(jsArgs[2]) > 0);
+                                        assertEquals(String.valueOf(streamId), jsArgs[3]);
+                                        if ("claude".equals(session.getProvider())) {
+                                            assertTrue(jsArgs[1].contains("boundaries"));
+                                            assertTrue(jsArgs[1].contains("A🧩"));
+                                        } else {
+                                            assertEquals("", jsArgs[1]);
+                                        }
+                                    }
+                                    javaScriptCalls.add("onClaudeFollowUpActivity".equals(function)
+                                            ? function + ":" + jsArgs[1]
+                                            : ("showLoading".equals(function) || "showThinkingStatus".equals(function))
+                                                    ? function + ":" + jsArgs[0] : function);
                                     return null;
+                                case "flushPendingStreamingDeltasForReplay":
+                                    javaScriptCalls.add("flushPendingStreamingDeltasForReplay");
+                                    return false;
+                                case "isStreamingThinking":
+                                    return streaming;
                                 default:
                                     return defaultValue(method.getReturnType());
                             }

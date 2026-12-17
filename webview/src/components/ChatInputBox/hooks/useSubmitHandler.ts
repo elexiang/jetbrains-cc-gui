@@ -1,10 +1,10 @@
-import { useCallback, useRef } from 'react';
-import { expandQuoteTokens } from '../utils/quoteRegistry';
-import type { Attachment, ReasoningEffort } from '../types.js';
+import { useCallback, useLayoutEffect, useRef } from 'react';
+import { expandQuoteTokens, restoreQuotes, snapshotQuotes } from '../utils/quoteRegistry';
+import type { Attachment, ChatInputBoxProps, ReasoningEffort } from '../types.js';
 import type { Dispatch, SetStateAction } from 'react';
 import { isCodexEffortIndependentCommand, parseCodexCommand } from '../../../hooks/codexCommandDispatcher';
 import { getCodexReasoningCapabilities, isCodexUltraCapabilityUnconfirmed } from '../../../utils/codexReasoningCapabilities';
-import { getSessionTransitionPending } from '../../../utils/sessionTransitionState';
+import { getSessionTransitionPending, getTranscriptIdentity } from '../../../utils/sessionTransitionState';
 import { REVIEW_MESSAGE_MAX_CHARS } from '../../../utils/markdownReviewLimits';
 
 interface CompletionLike {
@@ -38,7 +38,9 @@ export interface UseSubmitHandlerOptions {
   promptCompletion: CompletionLike;
   dollarCommandCompletion: CompletionLike;
   recordInputHistory: (text: string) => void;
-  onSubmit?: (content: string, attachmentsToSend?: Attachment[]) => void;
+  /** Put cleared text back when the transcript changed before the deferred handoff. */
+  restoreText?: (content: string) => void;
+  onSubmit?: ChatInputBoxProps['onSubmit'];
   onInstallSdk?: () => void;
   addToast?: (message: string, type: 'info' | 'warning' | 'error' | 'success') => void;
   t: (key: string, options?: Record<string, unknown>) => string;
@@ -75,6 +77,7 @@ export function useSubmitHandler({
   promptCompletion,
   dollarCommandCompletion,
   recordInputHistory,
+  restoreText,
   onSubmit,
   onInstallSdk,
   addToast,
@@ -83,6 +86,9 @@ export function useSubmitHandler({
   // Input clearing is deferred, so a second press inside that window would read
   // the same still-present text and send it twice; trip this until it fires.
   const submittingRef = useRef(false);
+  // A turn may start between the keypress and the delayed handoff.
+  const latestSubmit = useRef(onSubmit);
+  useLayoutEffect(() => { latestSubmit.current = onSubmit; }, [onSubmit]);
 
   return useCallback(() => {
     if (submitBlocked) {
@@ -189,11 +195,27 @@ export function useSubmitHandler({
     // pass first, or a session switch would swallow the typed input and draft.
     if (submittingRef.current) return;
     submittingRef.current = true;
+    const transcript = getTranscriptIdentity();
+    const quotes = snapshotQuotes(content);
     if (!reviews) clearSubmittedDraft();
     setTimeout(() => {
       submittingRef.current = false;
+      // A matching clear retires this send along with the old queue; only its text
+      // returns to the input. If cleanup is still pending, keep it with the old queue.
+      if (getTranscriptIdentity() !== transcript) {
+        if (!reviews) {
+          restoreQuotes(quotes);
+          restoreText?.(content);
+        }
+        return;
+      }
       if (reviews && reviewSubmission?.isCurrent && !reviewSubmission.isCurrent()) return;
-      onSubmit(content, attachmentsToSend);
+      const submit = latestSubmit.current ?? onSubmit;
+      if (getSessionTransitionPending()) {
+        if (!reviews) submit(content, attachmentsToSend, 'outgoing');
+        return;
+      }
+      submit(content, attachmentsToSend);
       reviewSubmission?.onSubmitted();
       if (reviews) clearSubmittedDraft();
     }, 10);
@@ -220,6 +242,7 @@ export function useSubmitHandler({
     promptCompletion,
     dollarCommandCompletion,
     recordInputHistory,
+    restoreText,
     onSubmit,
     onInstallSdk,
     addToast,

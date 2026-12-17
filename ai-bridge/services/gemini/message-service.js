@@ -64,8 +64,7 @@
 
 import { execFileSync } from 'node:child_process';
 import fs from 'fs';
-import { createRequire } from 'node:module';
-import { homedir, tmpdir } from 'os';
+import { homedir } from 'os';
 import { join, resolve } from 'path';
 import { resolveGeminiCliPath, enrichPathWithBinDirs, commonCliBinDirs } from '../../utils/cli-path.js';
 import { killChildTree, runCliStreaming } from '../../utils/cli-spawn.js';
@@ -100,8 +99,29 @@ import {
   resolveImageMimeType,
 } from '../../utils/cli-image-input.js';
 import { reformatFileLineReferences } from '../../utils/file-line-references.js';
+import { createStepUsageTracker } from './step-usage.js';
+import {
+  agentDisplayText,
+  agentThinkingSummaries,
+  checkpointSummaryText,
+  checkpointTimestampMs,
+  extractStepToolCalls,
+  extractStepToolResultText,
+  readStoredAgentUsageFields,
+} from './stored-step-decoder.js';
+import { withConversationSnapshot } from './conversation-snapshot.js';
 
-const require = createRequire(import.meta.url);
+export {
+  agentDisplayText,
+  agentStepUsage,
+  agentThinkingSummaries,
+  checkpointSummaryText,
+  extractStepToolCalls,
+  extractStepToolResultText,
+  extractToolCallFromBlob,
+} from './stored-step-decoder.js';
+export { hasDisplayableGeminiUsage, mapGeminiUsageToCanonical } from './step-usage.js';
+export { _resetSqliteCache, resetSqliteCache, copyBoundedFileSync } from './conversation-snapshot.js';
 
 function logDebug(...args) {
   console.error('[DEBUG][Gemini]', ...args);
@@ -122,9 +142,6 @@ const KNOWN_STEP_TYPES = new Set([
 // steps.step_type 23 is the CHECKPOINT the CLI writes when it compacts the
 // conversation; the summary rides on payload field 30.5.
 const CHECKPOINT_STEP_TYPE = 23;
-// The CLI wraps a checkpoint summary in this element; the webview wants plain Markdown.
-const COMPACT_SUMMARY_OPEN = '<summary>';
-const COMPACT_SUMMARY_CLOSE = '</summary>';
 
 /**
  * Conversation id usable for `--conversation`: non-empty, not one of the
@@ -221,7 +238,7 @@ const ATTACHMENT_INVALID_REASON = 'image data is missing or unreadable';
  * @param {unknown} attachments
  * @returns {Array<{ name: string, reason: string }>}
  */
-function collectAttachmentRejections(attachments) {
+export function collectAttachmentRejections(attachments) {
   if (!Array.isArray(attachments)) return [];
   const rejections = [];
   for (const att of attachments) {
@@ -404,6 +421,19 @@ export function extractToolResultText(result) {
   } catch {
     return String(result);
   }
+}
+
+function resolveTerminalToolResult(state, info, takeNotice) {
+  const error = info?.error;
+  const content = error?.message
+    ? `${error.type || 'TOOL_ERROR'}: ${error.message}`
+    : extractToolResultText(info?.output);
+  // Reading stderr consumes the notice. Only a blank result can claim it.
+  if (!String(content || '').trim()) {
+    const notice = takeNotice();
+    if (notice) return { content: notice, isError: true };
+  }
+  return { content, isError: state === 'ERROR' || Boolean(info?.isError || error) };
 }
 
 /**
@@ -866,10 +896,10 @@ export function isTurnActivityLive({
 /**
  * Builds the CLI argument list for a headless Antigravity print-mode turn.
  *
- * @param {{ sessionId?: string, model?: string, permissionMode?: string }} options Turn spawn options.
+ * @param {{ sessionId?: string, model?: string, permissionMode?: string, sandbox?: boolean }} options Turn spawn options.
  * @returns {string[]} cli argument vector for spawning agy
  */
-export function buildGeminiArgs({ sessionId, model, permissionMode = '' }) {
+export function buildGeminiArgs({ sessionId, model, permissionMode = '', sandbox = false }) {
   // NO prompt token ever rides argv: the CLI reads the turn's prompt from
   // stdin as one NDJSON user message (buildGeminiStdinPayload). An argv
   // `-p <prompt>` value cannot carry newlines through the cmd.exe wrapper
@@ -899,7 +929,7 @@ export function buildGeminiArgs({ sessionId, model, permissionMode = '' }) {
   // The unified permission mode becomes the CLI posture flags (--mode plan,
   // --dangerously-skip-permissions, ...). Unknown/blank modes map to no flags
   // — deny-by-default is what the CLI does outside a posture anyway.
-  args.push(...GeminiPermissionMapper.toProvider(permissionMode).args);
+  args.push(...GeminiPermissionMapper.toProvider(permissionMode, { sandbox: Boolean(sandbox) }).args);
   return args;
 }
 
@@ -922,261 +952,6 @@ export function buildGeminiStdinPayload(prompt) {
 }
 
 /**
- * Map an agy usage object onto the canonical `[USAGE]` wire shape — the key
- * names every downstream consumer already reads (util/TokenUsageUtils.java,
- * the webview footer's turnUsage reader, claude's emitUsageTag output):
- * `input_tokens` / `output_tokens` / `cache_creation_input_tokens` /
- * `cache_read_input_tokens`, plus an additive `thinking_tokens`. Present
- * fields map verbatim (a reported 0 stays 0); absent fields stay absent, and
- * `total_tokens` (the CLI's own sum, read by no consumer) is not carried.
- *
- * Returns null when the object carries nothing displayable: absent, empty,
- * all-zero, or thinking-only (a figure must be showable in the per-turn
- * footer to be worth recording; thinking rides along on real turns, but a
- * thinking-only report maps to nothing at all). Emitting a stored zero
- * would read as a genuinely free turn — a lie — so an all-zero report maps
- * to nothing too.
- * @param {unknown} usage raw CLI usage object
- * @returns {Record<string, number>|null} canonical usage or null (nothing to emit)
- */
-export function mapGeminiUsageToCanonical(usage) {
-  if (!usage || typeof usage !== 'object') return null;
-  const mapped = {};
-  const num = (value) => (typeof value === 'number' && Number.isFinite(value) ? value : undefined);
-  const input = num(usage.input_tokens);
-  const output = num(usage.output_tokens);
-  const cacheCreation = num(usage.cache_creation_input_tokens);
-  const cacheRead = num(usage.cache_read_tokens);
-  const thinking = num(usage.thinking_tokens);
-  if (input !== undefined) mapped.input_tokens = input;
-  if (output !== undefined) mapped.output_tokens = output;
-  // A reported cache-creation figure passes through verbatim instead of
-  // being dropped.
-  if (cacheCreation !== undefined) mapped.cache_creation_input_tokens = cacheCreation;
-  if (cacheRead !== undefined) mapped.cache_read_input_tokens = cacheRead;
-  if (thinking !== undefined) mapped.thinking_tokens = thinking;
-  // Only a displayable figure (input / output / cache) qualifies; thinking
-  // alone never triggers emission (the footer would hide it — nothing would
-  // be shown for what was stamped).
-  const reported = [input, output, cacheCreation, cacheRead].some((value) => value !== undefined && value > 0);
-  return reported ? mapped : null;
-}
-
-function readVarint(buf, offset) {
-  let result = 0;
-  let shift = 0;
-  let i = offset;
-  while (i < buf.length) {
-    const b = buf[i++];
-    result += (b & 0x7f) * (2 ** shift);
-    if ((b & 0x80) === 0) {
-      return { value: result, end: i };
-    }
-    shift += 7;
-    if (shift > 63) return null;
-  }
-  return null;
-}
-
-function lengthEndsWalk(len, offset, limit) {
-  return !Number.isSafeInteger(len) || len < 0 || offset + len > limit;
-}
-
-function skipVarint(buf, offset) {
-  let i = offset;
-  while (i < buf.length && (buf[i] & 0x80) !== 0) {
-    i++;
-  }
-  if (i >= buf.length) return null;
-  return i + 1;
-}
-
-/**
- * Extract agent display text from step_payload protobuf.
- * Walks the protobuf the way ProtoFields does: field 20 wire 2 contains
- * length-delimited field 1 (assistant prose).
- * Returns the first non-empty valid UTF-8 field 1 text, or null.
- * Ignores field 3 (thinking), field 8 (duplicate), and field 14.
- * @param {Uint8Array|Buffer} payload
- * @returns {string|null}
- */
-export function agentDisplayText(payload) {
-  if (!payload || !(payload instanceof Uint8Array || Buffer.isBuffer(payload))) {
-    return null;
-  }
-  const buf = Buffer.isBuffer(payload) ? payload : Buffer.from(payload);
-  if (buf.length === 0) return null;
-
-  const field20Blobs = [];
-  let i = 0;
-  try {
-    while (i < buf.length) {
-      const tagRes = readVarint(buf, i);
-      if (!tagRes) break;
-      i = tagRes.end;
-      const tag = tagRes.value;
-      const field = Math.floor(tag / 8);
-      const wire = tag & 0x7;
-      if (field <= 0) break;
-
-      if (wire === 0) {
-        const next = skipVarint(buf, i);
-        if (next === null) break;
-        i = next;
-      } else if (wire === 2) {
-        const lenRes = readVarint(buf, i);
-        if (!lenRes) break;
-        i = lenRes.end;
-        const len = lenRes.value;
-        if (lengthEndsWalk(len, i, buf.length)) break;
-        if (field === 20) {
-          field20Blobs.push(buf.subarray(i, i + len));
-        }
-        i += len;
-      } else if (wire === 1) {
-        if (i + 8 > buf.length) break;
-        i += 8;
-      } else if (wire === 5) {
-        if (i + 4 > buf.length) break;
-        i += 4;
-      } else {
-        break;
-      }
-    }
-  } catch {
-    // Truncated or malformed outer payload — keep whatever parsed cleanly.
-  }
-
-  const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
-
-  for (const blob of field20Blobs) {
-    let j = 0;
-    try {
-      while (j < blob.length) {
-        const tagRes = readVarint(blob, j);
-        if (!tagRes) break;
-        j = tagRes.end;
-        const tag = tagRes.value;
-        const field = Math.floor(tag / 8);
-        const wire = tag & 0x7;
-        if (field <= 0) break;
-
-        if (wire === 0) {
-          const next = skipVarint(blob, j);
-          if (next === null) break;
-          j = next;
-        } else if (wire === 2) {
-          const lenRes = readVarint(blob, j);
-          if (!lenRes) break;
-          j = lenRes.end;
-          const len = lenRes.value;
-          if (lengthEndsWalk(len, j, blob.length)) break;
-          if (field === 1) {
-            if (len > 0) {
-              try {
-                const text = utf8Decoder.decode(blob.subarray(j, j + len));
-                if (text.length > 0) {
-                  return text;
-                }
-              } catch {
-                // Invalid UTF-8: skip this value and keep scanning the blob.
-                j += len;
-                continue;
-              }
-            }
-            // Skip empty field 1 blobs and look at the next field-20 blob
-            break;
-          }
-          j += len;
-        } else if (wire === 1) {
-          if (j + 8 > blob.length) break;
-          j += 8;
-        } else if (wire === 5) {
-          if (j + 4 > blob.length) break;
-          j += 4;
-        } else {
-          break;
-        }
-      }
-    } catch {
-      // Truncated inner blob
-    }
-  }
-
-  return null;
-}
-
-function walkLengthDelimited(buf, onField) {
-  let i = 0;
-  while (i < buf.length) {
-    const tagRes = readVarint(buf, i);
-    if (!tagRes) return;
-    i = tagRes.end;
-    const field = Math.floor(tagRes.value / 8);
-    const wire = tagRes.value & 0x7;
-    if (field <= 0) return;
-    if (wire === 0) {
-      const next = skipVarint(buf, i);
-      if (next === null) return;
-      i = next;
-    } else if (wire === 2) {
-      const lenRes = readVarint(buf, i);
-      if (!lenRes) return;
-      i = lenRes.end;
-      const len = lenRes.value;
-      if (lengthEndsWalk(len, i, buf.length)) return;
-      if (onField(field, buf.subarray(i, i + len))) return;
-      i += len;
-    } else if (wire === 1) {
-      if (i + 8 > buf.length) return;
-      i += 8;
-    } else if (wire === 5) {
-      if (i + 4 > buf.length) return;
-      i += 4;
-    } else {
-      return;
-    }
-  }
-}
-
-/**
- * Short narrations stored in protobuf field 20.3.
- * agy 1.4.11 keeps these in the conversation DB and does not stream them.
- * Empty and invalid UTF-8 values are skipped. This is not the answer:
- * {@link agentDisplayText} still returns only field 1.
- * @param {Uint8Array|Buffer} payload
- * @returns {string[]}
- */
-export function agentThinkingSummaries(payload) {
-  if (!payload || !(payload instanceof Uint8Array || Buffer.isBuffer(payload))) {
-    return [];
-  }
-  const buf = Buffer.isBuffer(payload) ? payload : Buffer.from(payload);
-  if (buf.length === 0) return [];
-  const summaries = [];
-  const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
-  try {
-    walkLengthDelimited(buf, (field, blob) => {
-      if (field !== 20) return false;
-      walkLengthDelimited(blob, (innerField, inner) => {
-        if (innerField !== 3 || inner.length === 0) return false;
-        try {
-          const text = utf8Decoder.decode(inner);
-          if (text.length > 0) summaries.push(text);
-        } catch {
-          // Invalid UTF-8: skip this value and keep scanning.
-        }
-        return false;
-      });
-      return false;
-    });
-  } catch {
-    // Truncated or malformed payload — keep whatever parsed cleanly.
-  }
-  return summaries;
-}
-
-/**
  * Returns the missing suffix if stored text extends shown text and starts with it.
  * Otherwise returns ''.
  * @param {unknown} shown
@@ -1189,43 +964,6 @@ export function missingStoredSuffix(shown, stored) {
   if (!stored.startsWith(shown)) return '';
   if (stored.length <= shown.length) return '';
   return stored.slice(shown.length);
-}
-
-let sqliteResolved = false;
-let cachedDatabaseSync = null;
-let forceSqliteUnavailable = false;
-
-/**
- * Resets the cached `node:sqlite` resolution state for testing.
- *
- * @param {{ unavailable?: boolean }} [options] Optional test override to simulate missing `node:sqlite`.
- */
-export function _resetSqliteCache(options = {}) {
-  sqliteResolved = false;
-  cachedDatabaseSync = null;
-  forceSqliteUnavailable = Boolean(options && options.unavailable);
-}
-export { _resetSqliteCache as resetSqliteCache };
-
-function resolveDatabaseSync(convId) {
-  if (sqliteResolved) {
-    return cachedDatabaseSync;
-  }
-  sqliteResolved = true;
-  try {
-    if (forceSqliteUnavailable) {
-      const err = new Error("Cannot find module 'node:sqlite'");
-      err.code = 'ERR_MODULE_NOT_FOUND';
-      throw err;
-    }
-    ({ DatabaseSync: cachedDatabaseSync } = require('node:sqlite'));
-  } catch (err) {
-    cachedDatabaseSync = null;
-    console.error(
-      `[gemini] failed to import node:sqlite (${err?.code || err?.name || 'Error'}): ${convId}`
-    );
-  }
-  return cachedDatabaseSync;
 }
 
 /**
@@ -1254,65 +992,6 @@ export function getConversationDbSignature(convId, cliHome) {
     // -wal sidecar is optional
   }
   return `${dbStat.mtimeMs}:${dbStat.size}|${walPart}`;
-}
-
-function withConversationSnapshot(convId, cliHome, purpose, read) {
-  const DatabaseSync = resolveDatabaseSync(convId);
-  if (!DatabaseSync) {
-    return null;
-  }
-
-  const baseHome = cliHome || homedir();
-  const dbPath = join(baseHome, '.gemini', 'antigravity-cli', 'conversations', `${convId}.db`);
-
-  let tempDir = null;
-  let db = null;
-  try {
-    // A read-only open of a live WAL database creates or rewrites -wal/-shm.
-    // Copy the trio and open the copy so the conversation files stay untouched.
-    const snapshot = copyConversationDbToTemp(dbPath);
-    tempDir = snapshot.dir;
-    db = new DatabaseSync(snapshot.dbPath, { readOnly: true });
-    db.exec('PRAGMA busy_timeout = 500;');
-    return read(db);
-  } catch (err) {
-    console.error(
-      `[gemini] ${purpose} (${err?.code || err?.name || 'Error'}): ${convId}`
-    );
-    return null;
-  } finally {
-    if (db) {
-      try {
-        db.close();
-      } catch {
-        // ignore close error
-      }
-    }
-    if (tempDir) {
-      try {
-        fs.rmSync(tempDir, { recursive: true, force: true });
-      } catch {
-        // ignore cleanup error
-      }
-    }
-  }
-}
-
-function readLatestStoredAgentReply(convId, cliHome) {
-  const row = withConversationSnapshot(convId, cliHome, 'failed to read stored reply', (db) => {
-    const userBoundary = db.prepare(
-      'SELECT MAX(idx) AS maxUserIdx FROM steps WHERE step_type = 14'
-    ).get();
-    const minIdx = userBoundary && typeof userBoundary.maxUserIdx === 'number'
-      ? userBoundary.maxUserIdx
-      : -1;
-    const stmt = db.prepare(
-      'SELECT step_payload FROM steps WHERE step_type = 15 AND idx > ? ORDER BY idx DESC LIMIT 1'
-    );
-    return stmt.get(minIdx) || null;
-  });
-  if (!row || !row.step_payload) return null;
-  return agentDisplayText(row.step_payload);
 }
 
 /**
@@ -1353,92 +1032,6 @@ export function readTurnCompactionCheckpoint(convId, cliHome, afterIdx = -1) {
 }
 
 /**
- * Summary body of a CHECKPOINT step payload: field 30 is the checkpoint record and
- * 30.5 its summary, wrapped in the `<summary>` element the terminal renders as a
- * card. The wrapper is stripped because the webview renders the body as Markdown,
- * where a bare `<summary>` line would read as markup.
- * @param {Uint8Array|Buffer} payload
- * @returns {string} summary body, or '' when the payload carries none
- */
-export function checkpointSummaryText(payload) {
-  if (!payload || !(payload instanceof Uint8Array || Buffer.isBuffer(payload))) {
-    return '';
-  }
-  const buf = Buffer.isBuffer(payload) ? payload : Buffer.from(payload);
-  if (buf.length === 0) return '';
-  let summary = '';
-  try {
-    walkLengthDelimited(buf, (field, blob) => {
-      if (field !== 30) return false;
-      walkLengthDelimited(blob, (innerField, innerBlob) => {
-        if (innerField !== 5) return false;
-        summary = decodeUtf8Text(innerBlob);
-        return true;
-      });
-      return true;
-    });
-  } catch {
-    return '';
-  }
-  if (!summary) return '';
-  let body = summary.trim();
-  if (body.startsWith(COMPACT_SUMMARY_OPEN)) {
-    body = body.slice(COMPACT_SUMMARY_OPEN.length);
-    // The wrapper closes before any trailing text, so drop its last close tag only.
-    const close = body.lastIndexOf(COMPACT_SUMMARY_CLOSE);
-    if (close >= 0) body = body.slice(0, close) + body.slice(close + COMPACT_SUMMARY_CLOSE.length);
-  }
-  return body.trim();
-}
-
-/**
- * Field 5.1 is the checkpoint's own timestamp (seconds 1, nanos 2) — the only
- * clock the payload carries.
- * @param {Uint8Array|Buffer} payload
- * @returns {number|null} epoch milliseconds, or null when unusable
- */
-function checkpointTimestampMs(payload) {
-  if (!payload || !(payload instanceof Uint8Array || Buffer.isBuffer(payload))) {
-    return null;
-  }
-  const buf = Buffer.isBuffer(payload) ? payload : Buffer.from(payload);
-  const nested = (blob, field, onMatch) => {
-    if (!blob) return null;
-    let found = null;
-    try {
-      walkLengthDelimited(blob, (candidate, value) => {
-        if (candidate !== field) return false;
-        found = value;
-        return true;
-      });
-    } catch {
-      return null;
-    }
-    return found ? onMatch(found) : null;
-  };
-  const stampBlob = nested(buf, 5, (stepBlob) => nested(stepBlob, 1, (stamp) => stamp));
-  if (!stampBlob) return null;
-  let seconds = 0;
-  let nanos = 0;
-  let i = 0;
-  while (i < stampBlob.length) {
-    const tagRes = readVarint(stampBlob, i);
-    if (!tagRes) break;
-    i = tagRes.end;
-    const field = Math.floor(tagRes.value / 8);
-    const wire = tagRes.value & 0x7;
-    if (wire !== 0) break;
-    const valRes = readVarint(stampBlob, i);
-    if (!valRes) break;
-    i = valRes.end;
-    if (field === 1) seconds = valRes.value;
-    else if (field === 2) nanos = valRes.value;
-  }
-  if (!seconds) return null;
-  return seconds * 1000 + Math.floor(nanos / 1e6);
-}
-
-/**
  * A compaction checkpoint as the shared compact-summary envelope.
  *
  * The webview renders any message whose raw carries `isCompactSummary` as the
@@ -1467,189 +1060,64 @@ export function createCompactionMessage(checkpoint) {
 }
 
 /**
- * Extract single-step token usage from a `steps.metadata` protobuf blob.
- * Field 9 (`ModelUsageStats`) holds per-call figures:
- *   field 2: input_tokens (varint)
- *   field 3: output_tokens (varint)
- *   field 4: cache_write_tokens (varint -> cache_creation_input_tokens)
- *   field 5: cache_read_tokens (varint -> cache_read_input_tokens)
- *   field 9: thinking_output_tokens (varint -> thinking_tokens)
- * @param {Uint8Array|Buffer} payload
- * @returns {Record<string, number>|null}
+ * Read all stored non-empty tool result texts (`step_type = 132`, `idx > minStepIdx`)
+ * keyed by `callId` in a single SQLite snapshot copy.
+ *
+ * @param {string} convId
+ * @param {string} [cliHome]
+ * @param {number} [minStepIdx]
+ * @returns {Map<string, string>}
  */
-export function agentStepUsage(payload) {
-  if (!payload || !(payload instanceof Uint8Array || Buffer.isBuffer(payload))) {
-    return null;
-  }
-  const buf = Buffer.isBuffer(payload) ? payload : Buffer.from(payload);
-  if (buf.length === 0) return null;
-  let usageBlob = null;
-  try {
-    walkLengthDelimited(buf, (field, blob) => {
-      if (field === 9 && blob.length > 0) {
-        usageBlob = blob;
-        return true;
-      }
-      return false;
-    });
-  } catch {
-    return null;
-  }
-  if (!usageBlob) return null;
-
-  const varints = {};
-  let i = 0;
-  try {
-    while (i < usageBlob.length) {
-      const tagRes = readVarint(usageBlob, i);
-      if (!tagRes) break;
-      i = tagRes.end;
-      const field = Math.floor(tagRes.value / 8);
-      const wire = tagRes.value & 0x7;
-      if (field <= 0) break;
-      if (wire === 0) {
-        const valRes = readVarint(usageBlob, i);
-        if (!valRes) break;
-        i = valRes.end;
-        varints[field] = valRes.value;
-      } else if (wire === 2) {
-        const lenRes = readVarint(usageBlob, i);
-        if (!lenRes) break;
-        i = lenRes.end;
-        if (lengthEndsWalk(lenRes.value, i, usageBlob.length)) break;
-        i += lenRes.value;
-      } else if (wire === 1) {
-        if (i + 8 > usageBlob.length) break;
-        i += 8;
-      } else if (wire === 5) {
-        if (i + 4 > usageBlob.length) break;
-        i += 4;
-      } else {
-        break;
-      }
-    }
-  } catch {
-    // Keep whatever parsed cleanly
-  }
-
-  const rawUsage = {
-    input_tokens: varints[2] ?? 0,
-    output_tokens: varints[3] ?? 0,
-    cache_read_tokens: varints[5] ?? 0,
-    thinking_tokens: varints[9] ?? 0,
-  };
-  if (varints[4] !== undefined && varints[4] > 0) {
-    rawUsage.cache_creation_input_tokens = varints[4];
-  }
-  return mapGeminiUsageToCanonical(rawUsage);
-}
-
-function decodeUtf8Text(buf) {
-  if (!buf || buf.length === 0) return '';
-  try {
-    return Buffer.from(buf).toString('utf8');
-  } catch {
-    return '';
-  }
-}
-
-/**
- * Decode a single protobuf `callBlob` (`field 1` callId, `field 2` tool name,
- * `field 3` JSON arguments) from either a `step_type=15` agent step (`20.7`)
- * or a `step_type=132` tool step (`5.4`).
- * @param {Uint8Array|Buffer} blob
- * @returns {{ callId: string, name: string, input: Record<string, unknown> }|null}
- */
-export function extractToolCallFromBlob(blob) {
-  if (!blob || !(blob instanceof Uint8Array || Buffer.isBuffer(blob))) {
-    return null;
-  }
-  const buf = Buffer.isBuffer(blob) ? blob : Buffer.from(blob);
-  if (buf.length === 0) return null;
-  let callId = '';
-  let name = '';
-  let argsJson = '';
-  try {
-    walkLengthDelimited(buf, (field, valueBlob) => {
-      if (field === 1 && !callId) {
-        callId = decodeUtf8Text(valueBlob).trim();
-      } else if (field === 2 && !name) {
-        name = decodeUtf8Text(valueBlob).trim();
-      } else if (field === 3 && !argsJson) {
-        argsJson = decodeUtf8Text(valueBlob);
-      }
-      return false;
-    });
-  } catch {
-    return null;
-  }
-  if (!name) return null;
-  let input = {};
-  if (argsJson && argsJson.trim()) {
+export function readStoredToolResultsSince(convId, cliHome, minStepIdx = -1) {
+  const results = new Map();
+  const normalizedId = normalizeConversationId(convId);
+  if (!normalizedId) return results;
+  const baseHome = cliHome || homedir();
+  const dbPath = join(baseHome, '.gemini', 'antigravity-cli', 'conversations', `${normalizedId}.db`);
+  if (!fs.existsSync(dbPath)) return results;
+  const minIdx = Number.isInteger(minStepIdx) ? minStepIdx : -1;
+  withConversationSnapshot(normalizedId, cliHome, 'failed to read stored tool results', (db) => {
     try {
-      const parsed = JSON.parse(argsJson);
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        input = parsed;
+      const rows = db.prepare(
+        'SELECT step_payload FROM steps WHERE step_type = 132 AND idx > ? ORDER BY idx DESC'
+      ).all(minIdx);
+      for (const row of rows) {
+        if (!row?.step_payload) continue;
+        const calls = extractStepToolCalls(132, row.step_payload);
+        if (calls.length === 0) continue;
+        const text = extractStepToolResultText(row.step_payload);
+        if (!text) continue;
+        for (const call of calls) {
+          if (call.callId && !results.has(call.callId)) {
+            results.set(call.callId, text);
+          }
+        }
       }
     } catch {
-      // Malformed or partial JSON keeps empty parameters safely
+      // Best-effort snapshot read
     }
-  }
-  return { callId, name, input };
+  });
+  return results;
 }
 
 /**
- * Extract tool calls carried inside a stored `steps.step_payload` protobuf blob.
- * - `step_type = 132` (TOOL): `field 5 -> field 4 -> callBlob`
- * - `step_type = 15` (AGENT): `field 20 -> repeated field 7 -> callBlob`
- * @param {number} stepType
- * @param {Uint8Array|Buffer} payload
- * @returns {Array<{ callId: string, name: string, input: Record<string, unknown> }>}
+ * Read the stored result text for a specific `toolCallId` from a conversation's
+ * SQLite database (`step_type = 132`). Used by ACP turns when `agy acp` omits
+ * `rawOutput`/`content` on `invoke_subagent` `tool_call_update` notifications.
+ *
+ * @param {string} convId
+ * @param {string} toolCallId
+ * @param {string} [cliHome]
+ * @param {number} [minStepIdx]
+ * @returns {string}
  */
-export function extractStepToolCalls(stepType, payload) {
-  if (!payload || !(payload instanceof Uint8Array || Buffer.isBuffer(payload))) {
-    return [];
-  }
-  if (stepType !== 15 && stepType !== 132) return [];
-  const buf = Buffer.isBuffer(payload) ? payload : Buffer.from(payload);
-  if (buf.length === 0) return [];
-  const calls = [];
-  try {
-    if (stepType === 132) {
-      walkLengthDelimited(buf, (field, blob) => {
-        if (field !== 5) return false;
-        let found = false;
-        walkLengthDelimited(blob, (innerField, callBlob) => {
-          if (innerField !== 4) return false;
-          const call = extractToolCallFromBlob(callBlob);
-          if (call) {
-            calls.push(call);
-            found = true;
-            return true;
-          }
-          return false;
-        });
-        return found;
-      });
-    } else {
-      walkLengthDelimited(buf, (field, blob) => {
-        if (field !== 20) return false;
-        walkLengthDelimited(blob, (innerField, callBlob) => {
-          if (innerField !== 7) return false;
-          const call = extractToolCallFromBlob(callBlob);
-          if (call) calls.push(call);
-          return false;
-        });
-        return false;
-      });
-    }
-  } catch {
-    // Keep whatever parsed cleanly
-  }
-  return calls;
+export function readStoredToolResultText(convId, toolCallId, cliHome, minStepIdx = -1) {
+  const targetCallId = typeof toolCallId === 'string' ? toolCallId.trim() : '';
+  if (!targetCallId) return '';
+  return readStoredToolResultsSince(convId, cliHome, minStepIdx).get(targetCallId) || '';
 }
 
-function readTurnStoredSnapshot(convId, cliHome) {
+export function readTurnStoredSnapshot(convId, cliHome, { historyAfter } = {}) {
   const normalizedId = normalizeConversationId(convId);
   if (!normalizedId) return null;
   const baseHome = cliHome || homedir();
@@ -1679,27 +1147,30 @@ function readTurnStoredSnapshot(convId, cliHome) {
       ).all(maxUserIdx);
 
       const thinkingSteps = [];
-      const usageEntries = [];
+      const usageByIdx = new Map();
       const toolCallsByIdx = new Map();
       const agentToolCalls = [];
+      let latestReply = null;
 
       for (const row of rows) {
         if (!row) continue;
         if (row.step_type === 15) {
+          const answer = row.step_payload == null ? '' : agentDisplayText(row.step_payload);
+          latestReply = { idx: row.idx, answer };
+          thinkingSteps.push({
+            idx: row.idx,
+            answer,
+            summaries: row.step_payload == null ? [] : agentThinkingSummaries(row.step_payload),
+          });
           if (row.step_payload != null) {
-            thinkingSteps.push({
-              idx: row.idx,
-              answer: agentDisplayText(row.step_payload),
-              summaries: agentThinkingSummaries(row.step_payload),
-            });
             extractStepToolCalls(15, row.step_payload).forEach((call, position) => {
               agentToolCalls.push({ stepIdx: row.idx, key: call.callId || `${row.idx}#${position}`, ...call });
             });
           }
           if (row.metadata != null) {
-            const mapped = agentStepUsage(row.metadata);
-            if (mapped) {
-              usageEntries.push({ idx: row.idx, usage: mapped });
+            const usage = readStoredAgentUsageFields(row.metadata);
+            if (usage && Object.keys(usage).length > 0) {
+              usageByIdx.set(row.idx, usage);
             }
           }
         } else if (row.step_type === 132 && row.step_payload != null) {
@@ -1710,14 +1181,40 @@ function readTurnStoredSnapshot(convId, cliHome) {
         }
       }
 
+      // Only ACP turn startup needs older IDs for replay suppression. The current
+      // turn was decoded above. Node 22.12 lacks StatementSync.iterate(), so
+      // read bounded pages by step index, retaining only IDs between pages.
+      let historicalToolCallIds;
+      if (Number.isInteger(historyAfter) && historyAfter < maxUserIdx && cols.has('step_payload')) {
+        historicalToolCallIds = new Set();
+        const history = db.prepare(
+          'SELECT idx, step_type, step_payload FROM steps WHERE idx > ? AND idx < ? '
+          + 'AND step_type IN (15, 132) AND step_payload IS NOT NULL ORDER BY idx LIMIT ?'
+        );
+        const pageSize = 64;
+        let cursor = historyAfter;
+        while (cursor < maxUserIdx) {
+          const page = history.all(cursor, maxUserIdx, pageSize);
+          for (const row of page) {
+            for (const call of extractStepToolCalls(row.step_type, row.step_payload)) {
+              if (call.callId) historicalToolCallIds.add(call.callId);
+            }
+          }
+          if (page.length < pageSize) break;
+          cursor = page.at(-1).idx;
+        }
+      }
+
       return {
-        hasUserSteps: maxUserIdx >= 0,
+        conversationId: normalizedId,
         maxUserIdx,
         maxStepIdx,
+        latestReply,
         thinkingSteps,
-        usageEntries,
+        usageByIdx,
         toolCallsByIdx,
         storedToolCallIds: new Set([...toolCallsByIdx.values()].map(call => call.callId).filter(Boolean)),
+        historicalToolCallIds,
         agentToolCalls,
       };
     } catch {
@@ -1778,35 +1275,6 @@ function jsonValuesEqual(a, b) {
   return true;
 }
 
-function readTurnStoredAgentUsages(convId, cliHome) {
-  if (!convId) return [];
-  const baseHome = cliHome || homedir();
-  const dbPath = join(baseHome, '.gemini', 'antigravity-cli', 'conversations', `${convId}.db`);
-  if (!fs.existsSync(dbPath)) return [];
-  return withConversationSnapshot(convId, cliHome, 'failed to read stored step usage', (db) => {
-    try {
-      const userBoundary = db.prepare(
-        'SELECT MAX(idx) AS maxUserIdx FROM steps WHERE step_type = 14'
-      ).get();
-      const minIdx = userBoundary && typeof userBoundary.maxUserIdx === 'number'
-        ? userBoundary.maxUserIdx
-        : -1;
-      const rows = db.prepare(
-        'SELECT metadata FROM steps WHERE step_type = 15 AND idx > ? AND metadata IS NOT NULL ORDER BY idx'
-      ).all(minIdx);
-      const usages = [];
-      for (const row of rows) {
-        if (!row || !row.metadata) continue;
-        const mapped = agentStepUsage(row.metadata);
-        if (mapped) usages.push(mapped);
-      }
-      return usages;
-    } catch {
-      return [];
-    }
-  }) || [];
-}
-
 /**
  * Reads agent thinking steps and user step presence from a conversation SQLite snapshot.
  *
@@ -1864,81 +1332,6 @@ export function thinkingSummaryDelta(previous, next) {
   return next;
 }
 
-// A checkpointed SQLite WAL is often larger than the reply we need, and a
-// multi-hundred-megabyte synchronous copy would freeze the turn. Anything
-// past this is skipped; the streamed text is already on screen.
-const MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024;
-const SNAPSHOT_CHUNK_BYTES = 1024 * 1024;
-
-/**
- * Copy src to dest, but stop when a read returns nothing.
- *
- * libuv's fs.copyFileSync (uv__fs_copyfile) records st_size once, then loops
- * on sendfile until that many bytes are copied. sendfile returns 0 once a
- * SQLite checkpoint truncates the WAL, bytes_to_send never reaches 0, and the
- * loop never ends. That call sits on the result path before STREAM_END, so
- * the chat keeps "generating" and the node process burns a core.
- * @param {string} src
- * @param {string} dest
- * @param {number} [maxBytes]
- */
-export function copyBoundedFileSync(src, dest, maxBytes = MAX_SNAPSHOT_BYTES) {
-  const srcFd = fs.openSync(src, 'r');
-  try {
-    const st = fs.fstatSync(srcFd);
-    if (st.size > maxBytes) {
-      const err = new Error('conversation snapshot is too large');
-      err.code = 'EFBIG';
-      throw err;
-    }
-    const destFd = fs.openSync(dest, 'w', st.mode);
-    try {
-      const buf = Buffer.allocUnsafe(SNAPSHOT_CHUNK_BYTES);
-      let offset = 0;
-      let remaining = st.size;
-      while (remaining > 0) {
-        const want = remaining < buf.length ? remaining : buf.length;
-        const n = fs.readSync(srcFd, buf, 0, want, offset);
-        if (n <= 0) break;
-        fs.writeSync(destFd, buf, 0, n);
-        offset += n;
-        remaining -= n;
-      }
-    } finally {
-      fs.closeSync(destFd);
-    }
-  } finally {
-    fs.closeSync(srcFd);
-  }
-}
-
-function copyConversationDbToTemp(dbPath) {
-  if (!fs.existsSync(dbPath)) {
-    const err = new Error('conversation database is missing');
-    err.code = 'ENOENT';
-    throw err;
-  }
-  const dir = fs.mkdtempSync(join(tmpdir(), 'gemini-reply-'));
-  const dest = join(dir, 'conversation.db');
-  try {
-    copyBoundedFileSync(dbPath, dest);
-    for (const suffix of ['-wal', '-shm']) {
-      const side = dbPath + suffix;
-      if (fs.existsSync(side)) {
-        copyBoundedFileSync(side, dest + suffix);
-      }
-    }
-    return { dir, dbPath: dest };
-  } catch (err) {
-    try {
-      fs.rmSync(dir, { recursive: true, force: true });
-    } catch {
-      // ignore cleanup error
-    }
-    throw err;
-  }
-}
-
 /**
  * Runs one Gemini CLI turn, streaming NDJSON events onto the bridge marker protocol with idle-silence reaping and activity checks.
  * @param {object} [options] Turn configuration options.
@@ -1950,10 +1343,13 @@ function copyConversationDbToTemp(dbPath) {
  * @param {Array} [options.attachments] Image attachments to materialize.
  * @param {string} [options.requestedCwd] Working directory requested before clamping.
  * @param {string} [options.permissionMode] Unified permission mode identifier.
+ * @param {boolean} [options.sandbox] Independent terminal isolation switch.
+ * @param {boolean} [options.geminiSandbox] Sandbox switch from the Java bridge.
  * @param {string} [options.cliHome] Optional home directory override.
  * @param {unknown} [options.thinking] Plugin Thinking flag.
  * @param {number} [options.postResultKillDelayMs] Grace period in ms after terminal result before killing a lingering child.
- * @returns {Promise<void>} completion promise when the turn stream closes
+ * @param {{signal?: AbortSignal}} [control] Cancellation for this turn.
+ * @returns {Promise<{outcome: string, sessionId?: string, error?: string}>} Result when the turn stream closes.
  */
 export async function sendMessage({
   message,
@@ -1964,10 +1360,13 @@ export async function sendMessage({
   attachments = [],
   requestedCwd = '',
   permissionMode = '',
+  sandbox = false,
+  geminiSandbox,
   cliHome = '',
   thinking,
   postResultKillDelayMs,
-} = {}) {
+} = {}, { signal } = {}) {
+  if (signal?.aborted) return { outcome: 'cancelled' };
   beginStream();
   const showThinking = thinkingEnabled(thinking);
 
@@ -1980,10 +1379,8 @@ export async function sendMessage({
 
   let hadResult = false;
   let failureEmitted = false;
-  let emittedDeltaCount = 0;
-  // Concatenation of agent text_delta steps only. Notices emitted before the
-  // CLI starts are not part of result.response, so they must not be included
-  // when checking whether that response still has an undelivered tail.
+  let turnError;
+  // Only agent text from the bound conversation can match result.response.
   let emittedAgentText = '';
   const emittedTextByStep = new Map();
   let lastAgentStepIndex = null;
@@ -2020,29 +1417,12 @@ export async function sendMessage({
       deniedToolText = value;
     }
   };
-  // Collect per-step usage figures for the current turn so CodexMessageHandler's
-  // TurnUsageAccumulator can sum all steps into turnUsage while keeping the
-  // latest step in message.usage and the context ring.
-  const streamStepUsages = new Map();
-  let unnamedStreamStepSeq = 0;
-  const emittedUsageStepKeys = new Set();
-  const emittedUsageIndices = new Set();
-  let emittedUsageCount = 0;
-  const emitStepUsageOnce = (stepKey, numericIdx, mappedUsage) => {
-    if (!mappedUsage) return;
-    if (emittedUsageStepKeys.has(stepKey)) return;
-    if (typeof numericIdx === 'number' && emittedUsageIndices.has(numericIdx)) return;
-    emittedUsageStepKeys.add(stepKey);
-    if (typeof numericIdx === 'number') {
-      emittedUsageIndices.add(numericIdx);
-    }
-    emittedUsageCount += 1;
-    emitUsage(mappedUsage);
-  };
+  const stepUsage = createStepUsageTracker(emitUsage);
   const emitFailure = (errorText, details) => {
     if (failureEmitted || hadResult) return;
     failureEmitted = true;
     const formatted = formatGeminiError(errorText);
+    turnError = formatted;
     emitSendError(formatted, 'gemini');
     console.log(JSON.stringify({ success: false, error: formatted, details }));
   };
@@ -2060,6 +1440,8 @@ export async function sendMessage({
     ? parsedKillDelay
     : POST_RESULT_KILL_DELAY_MS;
   let reapChild = null;
+  const stopPrint = () => killChildTree(reapChild, 'gemini');
+  signal?.addEventListener('abort', stopPrint, { once: true });
   let reapTimer = null;
   const clearIdleReapTimer = () => {
     if (reapTimer !== null) {
@@ -2124,10 +1506,16 @@ export async function sendMessage({
       // Images never block the turn: continue without them.
       console.error('[Gemini] failed to materialize image attachments:', err?.message || err);
     }
+    signal?.throwIfAborted();
     promptText = reformatFileLineReferences(promptText);
 
     const bin = resolveGeminiCliPath();
-    const args = buildGeminiArgs({ sessionId, model, permissionMode });
+    const args = buildGeminiArgs({
+      sessionId,
+      model,
+      permissionMode,
+      sandbox: Boolean(geminiSandbox ?? sandbox),
+    });
 
     const env = { ...process.env };
     const home = process.env.HOME || process.env.USERPROFILE || homedir();
@@ -2148,10 +1536,13 @@ export async function sendMessage({
       emitJsonStringMarker('[CONTENT_DELTA]', notice);
     }
 
-    let currentSessionId = normalizeConversationId(sessionId);
-    let polledSessionId = currentSessionId;
-    if (currentSessionId) {
-      emitSessionId(currentSessionId);
+    const requestedSessionId = normalizeConversationId(sessionId);
+    let polledSessionId = requestedSessionId;
+    let streamConversationConfirmed = false;
+    let conversationGeneration = 0;
+    const retiredConversationIds = new Set();
+    if (requestedSessionId) {
+      emitSessionId(requestedSessionId);
     }
 
     logDebug('spawn', bin, args.slice(0, 2).join(' '), `promptLen=${String(promptText || '').length}`, `cwd=${workCwd}`);
@@ -2163,9 +1554,8 @@ export async function sendMessage({
     const toolStates = new Map();
     // stdout step index -> key of the agent-row call lent to it until its own tool row commits.
     const borrowedCallKeyByStep = new Map();
-    let maxSeenStreamStepIndex = -1;
+    const streamAgentStepIndices = new Set();
     let streamUserStepIdx = -1;
-    const completedStreamStepIndices = new Set();
     // stderr offset at each tool's ACTIVE step: its notice can only come after that.
     const toolStderrStart = new Map();
     // shortcut: a tool first seen already finished has no start, so a notice that landed after
@@ -2190,6 +1580,18 @@ export async function sendMessage({
     // has not arrived yet. Interleaved unnamed tools (ACTIVE A, ACTIVE B,
     // DONE A, ERROR B) pair in start order, not "most recent wins".
     const pendingUnnamedToolIds = [];
+    const pairToolId = (stepIndex, terminal) => {
+      if (stepIndex !== undefined && stepIndex !== null) {
+        return conversationGeneration ? `${conversationGeneration}:${stepIndex}` : String(stepIndex);
+      }
+      if (terminal && pendingUnnamedToolIds.length) return pendingUnnamedToolIds.shift();
+
+      // A terminal-only step gets its own ID without leaving an open entry.
+      const id = `tool-${emittedToolUseIds.size + 1}`;
+      if (!terminal) pendingUnnamedToolIds.push(id);
+      return id;
+    };
+
     const activeInvokeSubagentCalls = new Set();
     const subagentStartTimes = new Map();
     const deferredInvokeSubagentCalls = new Set();
@@ -2204,6 +1606,14 @@ export async function sendMessage({
     let lastThinkingReadAt = 0;
     let cachedDbSnapshot = null;
     let preseededMaxStepIdx = -1;
+    const turnBoundary = (snapshot, convId = polledSessionId) => Math.max(
+      convId === requestedSessionId ? preseededMaxStepIdx : -1,
+      convId === polledSessionId ? streamUserStepIdx : -1,
+      snapshot?.conversationId === convId ? snapshot.maxUserIdx : -1,
+    );
+    // A row can commit after our pre-send read and still belong to the previous turn.
+    const hasStoredTurnBoundary = (snapshot) => snapshot.conversationId !== requestedSessionId
+      || preseededMaxStepIdx < 0 || Math.max(snapshot.maxUserIdx, streamUserStepIdx) > preseededMaxStepIdx;
     let lastWatchedStepKey = '';
     // Every read copies the whole conversation DB, so reads are spaced out.
     const THINKING_POLL_MS = 500;
@@ -2220,7 +1630,7 @@ export async function sendMessage({
       initialized: false,
     };
     isTurnActivityLive({
-      sessionId: currentSessionId,
+      sessionId: requestedSessionId,
       cliHome,
       workCwd: trackedWorkCwd,
       silenceMs: 0,
@@ -2287,8 +1697,11 @@ export async function sendMessage({
 
     const emitStoredThinkingFromSnapshot = (convId, stored, streamedAnswer) => {
       if (!showThinking || !stored || !Array.isArray(stored.thinkingSteps)) return;
+      if (!hasStoredTurnBoundary(stored)) return;
+      const boundary = turnBoundary(stored, convId);
       const streamed = typeof streamedAnswer === 'string' ? streamedAnswer.trim() : '';
       for (const step of stored.thinkingSteps) {
+        if (step.idx <= boundary) continue;
         const stepKey = `${convId}:${step.idx}`;
         const full = summarizeStoredStep(step, streamed);
         const prev = emittedThinkingByIdx.get(stepKey) || '';
@@ -2309,41 +1722,53 @@ export async function sendMessage({
       }
     };
 
-    const resolveStoredToolParams = ({ stepIndex, toolName, streamParams, snapshot }) => {
-      if (!snapshot || typeof stepIndex !== 'number') return null;
+    const resolveStoredToolCall = ({ stepIndex, toolName, streamParams, snapshot }) => {
+      if (!snapshot || snapshot.conversationId !== polledSessionId || typeof stepIndex !== 'number') return null;
+      const boundary = turnBoundary(snapshot);
+      borrowedCallKeyByStep.delete(stepIndex);
+      if (stepIndex <= boundary) {
+        return null;
+      }
       const exactCall = snapshot.toolCallsByIdx?.get(stepIndex);
       if (exactCall) {
-        // The tool's own row decides; any earlier guess for this step is released.
-        borrowedCallKeyByStep.delete(stepIndex);
-        return exactCall.input || null;
+        // The tool's own row can fill a missing name. A conflicting name
+        // rules out enrichment from any other call for this index.
+        return !toolName || exactCall.name === toolName ? exactCall : null;
       }
+      // On resume, a late model row can still belong to the previous user.
+      // A path match alone cannot establish turn ownership.
+      if (!toolName || !hasStoredTurnBoundary(snapshot)) return null;
       const calls = Array.isArray(snapshot.agentToolCalls) ? snapshot.agentToolCalls : [];
-      const lentElsewhere = new Set();
-      for (const [step, key] of borrowedCallKeyByStep) {
-        if (step !== stepIndex) lentElsewhere.add(key);
+      // Only the immediately preceding model step can have requested this
+      // tool. A sparse older row may still contain an abandoned call.
+      const caller = snapshot.thinkingSteps.findLast(step => step.idx < stepIndex);
+      if (!caller || caller.idx <= boundary) return null;
+      for (const idx of streamAgentStepIndices) {
+        // SQLite may still be missing the model step that stdout already saw.
+        if (idx > caller.idx && idx < stepIndex) return null;
       }
-      const isFree = (call) => Boolean(call)
-        && call.stepIdx > preseededMaxStepIdx && call.stepIdx > streamUserStepIdx
-        // A stored tool row owns its native call even if stdout introduces
-        // another parallel tool first, and a call lent to one tool is not lent twice.
-        && !(call.callId && snapshot.storedToolCallIds.has(call.callId))
-        && !lentElsewhere.has(call.key);
-      const borrowedKey = borrowedCallKeyByStep.get(stepIndex);
-      if (borrowedKey !== undefined) {
-        const borrowed = calls.find(call => call.key === borrowedKey);
-        if (isFree(borrowed)) return borrowed.input || null;
-        // Another tool's row claimed it: guess again below.
-        borrowedCallKeyByStep.delete(stepIndex);
-      }
+      const lentElsewhere = new Set(borrowedCallKeyByStep.values());
       const streamPath = extractComparableToolPath(streamParams);
+      const streamEntries = streamParams && typeof streamParams === 'object' && !Array.isArray(streamParams)
+        ? Object.entries(streamParams)
+        : [];
+      let match = null;
       for (const call of calls) {
-        if (!isFree(call) || call.name !== toolName) continue;
-        const callPath = extractComparableToolPath(call.input);
+        if (call.stepIdx !== caller.idx || call.name !== toolName || lentElsewhere.has(call.key)
+          || (call.callId && snapshot.storedToolCallIds.has(call.callId))) continue;
+        const callInput = call.input;
+        const callPath = extractComparableToolPath(callInput);
         if (streamPath && callPath && streamPath !== callPath) continue;
-        borrowedCallKeyByStep.set(stepIndex, call.key);
-        return call.input || null;
+        const sharedEntries = streamEntries.filter(([key]) => Object.hasOwn(callInput, key));
+        if (sharedEntries.some(([key, value]) => !jsonValuesEqual(value, callInput[key]))) continue;
+        // An unknown argument does not rule this call out. Count it when
+        // checking ambiguity, but require positive evidence before borrowing.
+        if (match) return null;
+        match = { call, agrees: sharedEntries.length > 0 || (streamPath && streamPath === callPath) };
       }
-      return null;
+      if (!match?.agrees) return null;
+      borrowedCallKeyByStep.set(stepIndex, match.call.key);
+      return match.call;
     };
 
     const reconcileToolInputs = (snapshot) => {
@@ -2354,50 +1779,59 @@ export async function sendMessage({
       for (const [toolIndex, toolState] of entries) {
         // stdout can settle a tool before SQLite commits its full arguments.
         // A later snapshot still updates that tool_use without replaying its result.
-        const hadLoan = borrowedCallKeyByStep.has(toolState.stepIndex);
-        const storedParams = resolveStoredToolParams({
+        const storedCall = resolveStoredToolCall({
           stepIndex: toolState.stepIndex,
-          toolName: toolState.toolName,
+          toolName: toolState.streamToolName,
           streamParams: toolState.streamParams,
           snapshot,
         });
-        // A revoked loan with no replacement falls back to what stdout said.
-        if (!storedParams && !hadLoan) continue;
-        const resolvedInput = mergeToolInputParams(toolState.streamParams, storedParams);
-        if (!jsonValuesEqual(toolState.emittedInput, resolvedInput)) {
+        // A newer caller or user boundary can invalidate an earlier match.
+        if (!storedCall && !toolState.hadStoredCall) continue;
+        toolState.hadStoredCall = Boolean(storedCall);
+        const toolName = toolState.streamToolName || storedCall?.name || 'tool';
+        const resolvedInput = mergeToolInputParams(toolState.streamParams, storedCall?.input);
+        if (toolState.toolName !== toolName || !jsonValuesEqual(toolState.emittedInput, resolvedInput)) {
+          toolState.toolName = toolName;
           toolState.emittedInput = resolvedInput;
-          emitToolUseMessage({ id: toolIndex, name: toolState.toolName, input: resolvedInput });
+          emitToolUseMessage({ id: toolIndex, name: toolName, input: resolvedInput });
         }
       }
     };
 
     const emitSettledDbUsages = (snapshot) => {
-      if (!snapshot || !Array.isArray(snapshot.usageEntries)) return;
-      for (const entry of snapshot.usageEntries) {
-        if (!entry || typeof entry.idx !== 'number') continue;
-        if (entry.idx <= preseededMaxStepIdx || entry.idx <= streamUserStepIdx) continue;
-        if (snapshot.hasUserSteps && entry.idx <= snapshot.maxUserIdx) continue;
-        const settled = completedStreamStepIndices.has(entry.idx) || maxSeenStreamStepIndex > entry.idx;
-        if (!settled) continue;
-        emitStepUsageOnce(String(entry.idx), entry.idx, entry.usage);
+      if (!snapshot || snapshot.conversationId !== polledSessionId) return;
+      const boundary = turnBoundary(snapshot);
+      for (const [idx, usage] of snapshot.usageByIdx) {
+        if (idx <= boundary) continue;
+        // A higher index can arrive before the preceding step's terminal update.
+        // Keep partial counters open for that update instead of publishing zeros.
+        if (!stepUsage.isSettled(idx, usage)) continue;
+        if (hasStoredTurnBoundary(snapshot) || streamAgentStepIndices.has(idx)) stepUsage.emitStored(idx, usage);
       }
     };
 
-    const preseedPriorTurnThinking = (convIdRaw) => {
+    const finishConversationUsage = (snapshot) => {
+      const boundary = turnBoundary(snapshot);
+      const hasUserBoundary = snapshot && hasStoredTurnBoundary(snapshot);
+      for (const [idx, usage] of snapshot?.usageByIdx ?? []) {
+        if (idx > boundary && (hasUserBoundary || streamAgentStepIndices.has(idx))) {
+          stepUsage.emitStored(idx, usage);
+        }
+      }
+      stepUsage.finishStream(boundary, snapshot?.usageByIdx, hasUserBoundary, streamAgentStepIndices);
+      return boundary;
+    };
+
+    const capturePreSendBoundary = (convIdRaw) => {
       const convId = normalizeConversationId(convIdRaw);
       if (!convId) return;
       const rawSig = getConversationDbSignature(convId, cliHome);
       if (!rawSig) return;
       const stored = readTurnStoredSnapshot(convId, cliHome);
-      if (!stored || !stored.hasUserSteps) return;
+      if (!stored) return;
+      preseededMaxStepIdx = stored.maxStepIdx;
       lastThinkingPollStamp = `${convId}|${rawSig}`;
       cachedDbSnapshot = stored;
-      preseededMaxStepIdx = stored.maxStepIdx;
-      if (showThinking) {
-        for (const step of stored.thinkingSteps) {
-          emittedThinkingByIdx.set(`${convId}:${step.idx}`, summarizeStoredStep(step, ''));
-        }
-      }
     };
 
     // Field 20.3 is the narration, and `step_type = 15/132` blobs carry the
@@ -2410,18 +1844,21 @@ export async function sendMessage({
     const pollStoredThinking = (convIdRaw, streamedAnswer, force = false, unthrottled = false) => {
       const convId = normalizeConversationId(convIdRaw);
       if (!convId) return null;
+      const sameConversation = cachedDbSnapshot?.conversationId === convId;
       const rawSig = getConversationDbSignature(convId, cliHome);
-      if (!rawSig) return null;
+      if (!rawSig) return sameConversation ? cachedDbSnapshot : null;
       const stamp = `${convId}|${rawSig}`;
       if (!force && stamp === lastThinkingPollStamp && cachedDbSnapshot) {
+        // A new stdout step can settle usage already present in the last read.
+        if (unthrottled) emitSettledDbUsages(cachedDbSnapshot);
         return cachedDbSnapshot;
       }
-      if (!force && !unthrottled && Date.now() - lastThinkingReadAt < THINKING_MIN_READ_GAP_MS) {
+      if (!force && !unthrottled && sameConversation && Date.now() - lastThinkingReadAt < THINKING_MIN_READ_GAP_MS) {
         return cachedDbSnapshot;
       }
       lastThinkingReadAt = Date.now();
       const stored = readTurnStoredSnapshot(convId, cliHome);
-      if (!stored) return cachedDbSnapshot;
+      if (!stored) return sameConversation ? cachedDbSnapshot : null;
       const hadPriorStamp = Boolean(lastThinkingPollStamp);
       const stampChanged = stamp !== lastThinkingPollStamp;
       lastThinkingPollStamp = stamp;
@@ -2435,12 +1872,12 @@ export async function sendMessage({
       return stored;
     };
 
-    if (currentSessionId) {
-      preseedPriorTurnThinking(currentSessionId);
+    if (requestedSessionId) {
+      capturePreSendBoundary(requestedSessionId);
     }
 
     // Every read copies the whole database. Without thinking, only an open tool
-    // waits on stored data (its stripped arguments); the result reads the rest.
+    // needs the periodic poll for its stripped arguments.
     const needsIdleDbReads = () => showThinking || emittedToolUseIds.size > emittedToolResultIds.size;
 
     // Print mode stays quiet while the model is only thinking or waiting on a tool,
@@ -2454,7 +1891,7 @@ export async function sendMessage({
         }
         if (!needsIdleDbReads()) return;
         // Before init a fresh turn has no id; the newest DB in the shared folder may be another window's.
-        const targetId = polledSessionId || currentSessionId;
+        const targetId = polledSessionId;
         if (targetId) {
           pollStoredThinking(targetId, emittedAgentText, false);
         }
@@ -2471,7 +1908,7 @@ export async function sendMessage({
     // close every unresolved tool_use with an error result before the stream
     // ends.
     const flushUnresolvedTools = () => {
-      const targetId = polledSessionId || currentSessionId;
+      const targetId = polledSessionId;
       if (targetId && emittedToolUseIds.size > emittedToolResultIds.size) {
         pollStoredThinking(targetId, emittedAgentText, true, true);
       }
@@ -2489,6 +1926,43 @@ export async function sendMessage({
       deferredInvokeSubagentCalls.clear();
     };
 
+    // A rotation first reported by the result keeps the streamed answer, so
+    // result.response is reconciled against what the user already saw.
+    const bindConversation = (convId, keepStreamedText = false) => {
+      if (!convId || convId === polledSessionId) return;
+      if (polledSessionId) {
+        // Keep already delivered output, but never use another conversation's
+        // step numbers to identify tools, boundaries, or the context snapshot.
+        flushUnresolvedTools();
+        // The old conversation can commit its last counters after our latest read.
+        const finalSnapshot = pollStoredThinking(polledSessionId, emittedAgentText, true, true);
+        finishConversationUsage(finalSnapshot?.conversationId === polledSessionId ? finalSnapshot : null);
+        retiredConversationIds.add(polledSessionId);
+        conversationGeneration += 1;
+        toolStates.clear();
+        borrowedCallKeyByStep.clear();
+        toolStderrStart.clear();
+        pendingUnnamedToolIds.length = 0;
+        streamUserStepIdx = -1;
+        streamAgentStepIndices.clear();
+        stepUsage.resetConversation();
+        emittedTextByStep.clear();
+        lastAgentStepIndex = null;
+        if (!keepStreamedText) {
+          emittedAgentText = '';
+          lastAgentStepText = '';
+        }
+        lastWatchedStepKey = '';
+        streamThinkingSnapshot = '';
+        cachedDbSnapshot = null;
+        lastThinkingPollStamp = '';
+      }
+      polledSessionId = convId;
+      turnActivityState.lastDbSig = getConversationDbSignature(convId, cliHome);
+      // The Java bridge takes the live conversation binding from this marker.
+      emitSessionId(convId);
+    };
+
     // Reap decision: no parsed stream line arrived within the window. Kill
     // the detached process group FIRST (the close event that follows lands
     // on an already-failing stream), then exactly one actionable error, then
@@ -2498,7 +1972,7 @@ export async function sendMessage({
       if (!hadResult && !failureEmitted) {
         const now = Date.now();
         const silenceMs = idleReapMinutes * 60 * 1000;
-        const activeSessionId = polledSessionId || currentSessionId;
+        const activeSessionId = polledSessionId;
         // Project file changes cannot be told apart from the user's own edits in the
         // IDE, so they may only extend a silent turn up to WORK_CWD_MAX_SILENCE_WINDOWS.
         const workCwdMayDefer = now - lastCliActivityAt < silenceMs * WORK_CWD_MAX_SILENCE_WINDOWS;
@@ -2568,6 +2042,7 @@ export async function sendMessage({
         ensureThinkingPoll();
       },
       onError: (msg) => {
+        if (signal?.aborted) return;
         // CLI-driven failures (spawn error or nonzero exit, both reported by
         // runCliStreaming through this callback) never override a result
         // already delivered; before a result they are authoritative and must
@@ -2590,6 +2065,7 @@ export async function sendMessage({
         emitFailure(msg + hint, { status: 'CLI_ERROR' });
       },
       onStderr: (text) => {
+        if (signal?.aborted) return;
         if (text) {
           resetIdleReapTimer();
         }
@@ -2606,6 +2082,7 @@ export async function sendMessage({
       },
       onCloseBeforeEnd: () => {
         flushUnresolvedTools();
+        if (signal?.aborted) return;
         // A stream that closes with no result event and no reported error
         // would otherwise be a silent dead turn (exit 0, nothing rendered).
         if (!hadResult && !failureEmitted) {
@@ -2621,7 +2098,7 @@ export async function sendMessage({
         emitStreamEndOnce();
       },
       onLine: (line) => {
-        if (hadResult || failureEmitted) return;
+        if (signal?.aborted || hadResult || failureEmitted) return;
         if (!line || !line.trim()) return;
         let event;
         try {
@@ -2638,63 +2115,72 @@ export async function sendMessage({
         resetIdleReapTimer();
 
         if (event.event === 'init') {
-          // A resumed turn already emitted the id pre-spawn; re-emitting the
-          // SAME id would notify the webview twice for one fact. Only a NEW id
-          // (CLI-side rotation) is forwarded.
+          // bindConversation only announces IDs that have not already been bound.
           const initConvId = normalizeConversationId(event.conversation_id);
-          if (initConvId) {
-            polledSessionId = initConvId;
-            turnActivityState.lastDbSig = getConversationDbSignature(initConvId, cliHome);
-          }
-          if (
-            typeof event.conversation_id === 'string'
-            && event.conversation_id
-            && event.conversation_id !== currentSessionId
-          ) {
-            currentSessionId = event.conversation_id;
-            emitSessionId(event.conversation_id);
-          }
+          if (retiredConversationIds.has(initConvId)) return;
+          bindConversation(initConvId);
+          if (initConvId) streamConversationConfirmed = true;
           ensureThinkingPoll();
         } else if (event.event === 'step_update') {
           const step = event.step_update;
           if (!step || typeof step !== 'object') return;
 
           const stepConvId = normalizeConversationId(step.conversation_id);
-          if (stepConvId && !polledSessionId) {
-            polledSessionId = stepConvId;
+          if (stepConvId) {
+            if (streamConversationConfirmed && stepConvId !== polledSessionId) return;
+            bindConversation(stepConvId);
+            streamConversationConfirmed = true;
           }
-          if (typeof step.step_index === 'number') {
-            if (step.step_index > maxSeenStreamStepIndex) {
-              maxSeenStreamStepIndex = step.step_index;
+          const terminal = step.state === 'DONE' || step.state === 'ERROR';
+          const numericIdx = typeof step.step_index === 'number' ? step.step_index : null;
+          // Stdout can also replay steps from before the current user turn.
+          // Filter them before they can emit text, tools, or counters.
+          const previousStep = numericIdx !== null && (step.step_type === 'user_input'
+            ? polledSessionId === requestedSessionId && numericIdx <= preseededMaxStepIdx
+            : numericIdx <= turnBoundary(cachedDbSnapshot));
+          if (previousStep) return;
+          const usageStepKey = stepUsage.record(step, terminal);
+          if (numericIdx !== null) {
+            const newUserBoundary = step.step_type === 'user_input' && step.step_index > streamUserStepIdx;
+            const newModelStep = step.step_type === 'agent_response' && !streamAgentStepIndices.has(step.step_index);
+            if (newUserBoundary) streamUserStepIdx = step.step_index;
+            if (step.step_type === 'agent_response') {
+              streamAgentStepIndices.add(step.step_index);
             }
-            if (step.step_type === 'user_input') {
-              streamUserStepIdx = Math.max(streamUserStepIdx, step.step_index);
-            }
-            if (step.step_type === 'agent_response' && (step.state === 'DONE' || step.state === 'ERROR')) {
-              completedStreamStepIndices.add(step.step_index);
+            if ((newUserBoundary || (newModelStep && borrowedCallKeyByStep.size > 0))
+              && cachedDbSnapshot?.conversationId === polledSessionId) {
+              if (newUserBoundary) emitStoredThinkingFromSnapshot(polledSessionId, cachedDbSnapshot, emittedAgentText);
+              reconcileToolInputs(cachedDbSnapshot);
             }
           }
           ensureThinkingPoll();
 
-          const activeConvId = step.conversation_id || polledSessionId || currentSessionId;
           const watchedStep = step.step_type === 'agent_response'
             || step.step_type === 'tool'
             || step.step_type === 'error_message';
+          // Once stdout usage is emitted it cannot be amended. Consult the DB
+          // before settlement even when thinking and its periodic poll are off.
+          // An earlier read (for a tool) may have cached only part of this step's counters.
+          const settlesStreamUsage = terminal && stepUsage.needsSnapshot(usageStepKey,
+            numericIdx === null ? undefined : cachedDbSnapshot?.usageByIdx.get(numericIdx));
           let currentDbSnapshot = cachedDbSnapshot;
-          if (watchedStep && (step.step_type === 'tool' || needsIdleDbReads())) {
-            const terminal = step.state === 'DONE' || step.state === 'ERROR';
+          if (watchedStep && (step.step_type === 'tool' || settlesStreamUsage || needsIdleDbReads())) {
             // A step's first line (and any tool event) is read unthrottled so
             // stored thinking and full tool parameters precede the UI update.
             const stepKey = `${step.step_type}:${step.step_index}`;
             const newStep = stepKey !== lastWatchedStepKey;
             lastWatchedStepKey = stepKey;
             currentDbSnapshot = pollStoredThinking(
-              activeConvId,
+              polledSessionId,
               emittedAgentText,
               terminal,
               newStep || step.step_type === 'tool',
             );
           }
+
+          // This event may itself have triggered the read that revealed a newer user row.
+          if (numericIdx !== null && step.step_type !== 'user_input'
+            && numericIdx <= turnBoundary(currentDbSnapshot)) return;
 
           if (step.step_type === 'agent_response') {
             const hasStepIndex = step.step_index !== undefined && step.step_index !== null;
@@ -2703,7 +2189,6 @@ export async function sendMessage({
               lastAgentStepText = emittedTextByStep.get(step.step_index) || '';
             }
             if (typeof step.text_delta === 'string' && step.text_delta) {
-              emittedDeltaCount += 1;
               emittedAgentText += step.text_delta;
               lastAgentStepText += step.text_delta;
               if (hasStepIndex) {
@@ -2711,28 +2196,8 @@ export async function sendMessage({
               }
               emitJsonStringMarker('[CONTENT_DELTA]', step.text_delta);
             }
-            if (step.usage && typeof step.usage === 'object') {
-              const mappedStepUsage = mapGeminiUsageToCanonical(step.usage);
-              if (mappedStepUsage) {
-                const usageStepKey = hasStepIndex
-                  ? String(step.step_index)
-                  : `unnamed-${++unnamedStreamStepSeq}`;
-                streamStepUsages.set(usageStepKey, mappedStepUsage);
-                if (step.state === 'DONE' || step.state === 'ERROR') {
-                  const numericIdx = hasStepIndex && typeof step.step_index === 'number'
-                    ? step.step_index
-                    : null;
-                  const supersededByDbTurn = Boolean(
-                    currentDbSnapshot
-                    && currentDbSnapshot.hasUserSteps
-                    && numericIdx !== null
-                    && numericIdx <= currentDbSnapshot.maxUserIdx
-                  );
-                  if (!supersededByDbTurn) {
-                    emitStepUsageOnce(usageStepKey, numericIdx, mappedStepUsage);
-                  }
-                }
-              }
+            if (terminal && usageStepKey !== null) {
+              stepUsage.settle(usageStepKey, numericIdx, currentDbSnapshot?.usageByIdx.get(numericIdx));
             }
           } else if (step.step_type === 'tool') {
             lastAgentStepIndex = null;
@@ -2741,34 +2206,25 @@ export async function sendMessage({
             //   ACTIVE: { step_index, state:"ACTIVE", step_type:"tool", tool_name, tool_info:{ name, parameters } }
             //   DONE:   ... tool_info:{ name, parameters, output: "<string>" }
             //   ERROR:  ... tool_info:{ name, parameters, error:{ type:"TOOL_ERROR", message } }
-            const hasIndex = step.step_index !== undefined && step.step_index !== null;
-            let toolIndex;
-            if (hasIndex) {
-              toolIndex = String(step.step_index);
-            } else if (step.state === 'DONE' || step.state === 'ERROR') {
-              // Terminal state of an unnamed tool: pair with the oldest
-              // still-pending tool_use; mint a fresh unique id only when no
-              // ACTIVE step announced one.
-              if (!pendingUnnamedToolIds.length) {
-                pendingUnnamedToolIds.push(`tool-${emittedToolUseIds.size + 1}`);
-              }
-              toolIndex = pendingUnnamedToolIds.shift();
-            } else {
-              toolIndex = `tool-${emittedToolUseIds.size + 1}`;
-              pendingUnnamedToolIds.push(toolIndex);
-            }
-            const toolName = step.tool_name || step.tool_info?.name || 'tool';
+            const toolIndex = pairToolId(step.step_index, terminal);
+            const previousTool = toolStates.get(toolIndex);
+            if (step.state === 'ACTIVE' && emittedToolResultIds.has(toolIndex)) return;
+            const streamToolName = step.tool_name || step.tool_info?.name || previousTool?.streamToolName || '';
             // Terminal events may repeat only the path; keep arguments already
             // delivered by ACTIVE while allowing newer fields to replace them.
-            const toolParams = mergeToolInputParams(toolStates.get(toolIndex)?.streamParams, step.tool_info?.parameters);
+            const toolParams = mergeToolInputParams(previousTool?.streamParams, step.tool_info?.parameters);
 
-            const isKnownState = step.state === 'ACTIVE' || step.state === 'DONE' || step.state === 'ERROR';
+            const isKnownState = step.state === 'ACTIVE' || terminal;
             if (!isKnownState) {
               console.error(`[gemini] unknown tool step state: ${String(step.state)}`);
             }
+            const storedCall = resolveStoredToolCall({
+              stepIndex: numericIdx, toolName: streamToolName, streamParams: toolParams, snapshot: currentDbSnapshot,
+            });
+            const toolName = streamToolName || storedCall?.name || 'tool';
             const normalizedToolName = toolName.toLowerCase().trim();
             if ((normalizedToolName === 'manage_subagent' || normalizedToolName === 'manage_subagents')
-                && (step.state === 'DONE' || step.state === 'ERROR')) {
+                && terminal) {
               applyManageSubagentLiveness(
                 trackedSubagentConversationIds,
                 extractToolResultText(step.tool_info?.output),
@@ -2804,56 +2260,38 @@ export async function sendMessage({
             // Every known state introduces the tool once, and updates its tool_use
             // input in place if the DB snapshot later fills parameters stripped
             // from stream-json stdout (such as edit_file Target/Replacement).
-            const stepIdxNum = hasIndex && typeof step.step_index === 'number' ? step.step_index : null;
-            const storedToolParams = resolveStoredToolParams({
-              stepIndex: stepIdxNum,
-              toolName,
-              streamParams: toolParams,
-              snapshot: currentDbSnapshot,
-            });
-            const resolvedToolParams = mergeToolInputParams(toolParams, storedToolParams);
+            const resolvedToolParams = mergeToolInputParams(toolParams, storedCall?.input);
             if (isKnownState && !emittedToolUseIds.has(toolIndex)) {
               emittedToolUseIds.add(toolIndex);
               toolStates.set(toolIndex, {
                 toolName,
-                stepIndex: stepIdxNum,
+                streamToolName,
+                stepIndex: numericIdx,
                 streamParams: toolParams,
                 emittedInput: resolvedToolParams,
+                hadStoredCall: Boolean(storedCall),
               });
               emitToolUseMessage({ id: toolIndex, name: toolName, input: resolvedToolParams });
               if (step.state === 'ACTIVE') toolStderrStart.set(toolIndex, stderrSeenLength);
-            } else if (isKnownState && !emittedToolResultIds.has(toolIndex)) {
-              const prevState = toolStates.get(toolIndex);
-              if (prevState) {
-                prevState.streamParams = toolParams;
-                if (!jsonValuesEqual(prevState.emittedInput, resolvedToolParams)) {
-                  prevState.emittedInput = resolvedToolParams;
-                  emitToolUseMessage({ id: toolIndex, name: toolName, input: resolvedToolParams });
-                }
+            } else if (isKnownState && previousTool) {
+              // A later terminal update can fill arguments without repeating the tool result.
+              const changed = previousTool.toolName !== toolName || !jsonValuesEqual(previousTool.emittedInput, resolvedToolParams);
+              previousTool.streamParams = toolParams;
+              previousTool.toolName = toolName;
+              previousTool.streamToolName = streamToolName;
+              previousTool.hadStoredCall = Boolean(storedCall);
+              if (changed) {
+                previousTool.emittedInput = resolvedToolParams;
+                emitToolUseMessage({ id: toolIndex, name: toolName, input: resolvedToolParams });
               }
             }
-            if ((step.state === 'DONE' || step.state === 'ERROR') && !emittedToolResultIds.has(toolIndex)) {
+            if (terminal && !emittedToolResultIds.has(toolIndex)) {
               emittedToolResultIds.add(toolIndex);
-              const err = step.tool_info?.error;
-              let resultText = err?.message
-                ? `${err.type || 'TOOL_ERROR'}: ${err.message}`
-                : extractToolResultText(step.tool_info?.output);
-              let isError = step.state === 'ERROR' || Boolean(step.tool_info?.isError || step.tool_info?.error);
-              // A soft-denied command arrives as DONE with an empty output.
-              // The explanation is on stderr; attach it when it is already here.
-              if (!String(resultText || '').trim()) {
-                const notice = takeDenyNotice(toolIndex);
-                if (notice) {
-                  resultText = notice;
-                  isError = true;
-                }
-              }
-              noteToolDenial(resultText, isError);
-              emitToolResultMessage({
-                toolUseId: toolIndex,
-                content: resultText,
-                isError,
-              });
+              const { content, isError } = resolveTerminalToolResult(
+                step.state, step.tool_info, () => takeDenyNotice(toolIndex),
+              );
+              noteToolDenial(content, isError);
+              emitToolResultMessage({ toolUseId: toolIndex, content, isError });
             }
           } else if (step.step_type === 'error_message') {
             // Live captures show these steps carry no renderable content today
@@ -2874,51 +2312,35 @@ export async function sendMessage({
         } else if (event.event === 'result') {
           // Re-entry guard: exactly one terminal branch per turn.
           if (hadResult || failureEmitted) return;
+          const res = event.result || {};
+          const resultConversationId = normalizeConversationId(res.conversation_id);
+          if (retiredConversationIds.has(resultConversationId)) return;
           hadResult = true;
           stopThinkingPoll();
+          bindConversation(resultConversationId, true);
           // Tools still without a terminal state when the result arrives are
           // never getting one — close them before the terminal markers.
           flushUnresolvedTools();
-          const res = event.result || {};
           // Emit one [USAGE] per agent step in the current turn before the stream ends.
           // In agy, `result.usage` sums `ModelUsageStats` across every `step_type = 15`
           // row in the ENTIRE conversation database (across all tool calls and all prior
           // turns), which inflates the context ring to tens of millions of tokens on long
           // sessions. Emitting each `step_type = 15` step of the current turn (`idx > maxUserIdx`
-          // in `.db`, or `streamStepUsages` from `step_update.usage`) lets Java's
+          // in `.db`, or counters from `step_update.usage`) lets Java's
           // TurnUsageAccumulator sum all steps of this turn into `turnUsage` while keeping
           // the latest step in `message.usage` and the context ring.
-          const convIdForUsage = normalizeConversationId(
-            res.conversation_id || polledSessionId || currentSessionId
-          );
+          const convIdForUsage = polledSessionId;
+          const responseText = res.response == null ? '' : String(res.response);
           const dbTurnSnapshot = convIdForUsage
-            ? pollStoredThinking(convIdForUsage, emittedAgentText, true, true)
+            ? pollStoredThinking(convIdForUsage, responseText || emittedAgentText, true, true)
             : null;
           // SQLite may still expose the previous user turn. The stdout boundary
           // belongs to this send even when its user row has not committed yet.
           // Without a stdout user step, rows already stored before the send are the previous turn's.
-          const turnStartIdx = streamUserStepIdx >= 0 ? streamUserStepIdx : preseededMaxStepIdx;
-          const dbUsageEntries = dbTurnSnapshot
-            ? dbTurnSnapshot.usageEntries.filter(entry => entry.idx > turnStartIdx)
-            : [];
-          if (dbUsageEntries.length > 0) {
-            for (const entry of dbUsageEntries) {
-              emitStepUsageOnce(String(entry.idx), entry.idx, entry.usage);
-            }
-          } else {
-            for (const [stepKey, streamUsage] of streamStepUsages.entries()) {
-              const numericIdx = /^-?\d+$/.test(stepKey) ? Number(stepKey) : null;
-              emitStepUsageOnce(stepKey, numericIdx, streamUsage);
-            }
-            if (emittedUsageCount === 0) {
-              const fallbackResultUsage = mapGeminiUsageToCanonical(res.usage);
-              if (fallbackResultUsage) {
-                emitStepUsageOnce('result-fallback', null, fallbackResultUsage);
-              }
-            }
-          }
-          const finalSessionId = res.conversation_id || currentSessionId || '';
-          const responseText = res.response == null ? '' : String(res.response);
+          const usageBoundary = finishConversationUsage(dbTurnSnapshot);
+          // A resumed conversation's aggregate includes earlier turns.
+          if (!requestedSessionId) stepUsage.emitFallback(res.usage);
+          const finalSessionId = polledSessionId;
           // Print mode's own stream close uses a canned ERROR after the
           // answer is already in result.response. That is not a failed turn.
           const deliveredDespiteClose = isDeliveredPrintModeClose(
@@ -2958,23 +2380,19 @@ export async function sendMessage({
               lastStepShown += reconciled.textToEmit;
             }
 
-            if (shown) {
-              const convId = normalizeConversationId(res.conversation_id || currentSessionId);
-              if (convId) {
-                const storedText = readLatestStoredAgentReply(convId, cliHome);
-                const storedSuffix = missingStoredSuffix(lastStepShown || shown, storedText)
-                  || missingStoredSuffix(shown, storedText);
-                if (storedSuffix) {
-                  console.error(
-                    `[gemini] stored reply extends streamed text by ${storedSuffix.length} chars; emitting the missing suffix`
-                  );
-                  emitJsonStringMarker('[CONTENT_DELTA]', storedSuffix);
-                  shown += storedSuffix;
-                  lastStepShown += storedSuffix;
-                }
+            const latestReply = dbTurnSnapshot?.latestReply;
+            if (shown && latestReply && latestReply.idx > usageBoundary
+              && (hasStoredTurnBoundary(dbTurnSnapshot) || streamAgentStepIndices.has(latestReply.idx))) {
+              const storedSuffix = missingStoredSuffix(lastStepShown || shown, latestReply.answer)
+                || missingStoredSuffix(shown, latestReply.answer);
+              if (storedSuffix) {
+                console.error(
+                  `[gemini] stored reply extends streamed text by ${storedSuffix.length} chars; emitting the missing suffix`
+                );
+                emitJsonStringMarker('[CONTENT_DELTA]', storedSuffix);
+                shown += storedSuffix;
               }
             }
-            pollStoredThinking(res.conversation_id || currentSessionId, shown, true);
 
             // agy 1.3.5 closes the turn after a soft-deny: SUCCESS, empty
             // response, no text_delta. The reason is stderr (or the tool
@@ -2995,7 +2413,7 @@ export async function sendMessage({
               // that happened, so the checkpoint written for this turn is surfaced as
               // the compact-summary card instead.
               const compaction = readTurnCompactionCheckpoint(finalSessionId, cliHome,
-                Math.max(preseededMaxStepIdx, streamUserStepIdx));
+                turnBoundary(dbTurnSnapshot, normalizeConversationId(finalSessionId)));
               if (compaction) {
                 emitMessageMarker(createCompactionMessage(compaction));
                 emitStreamEndOnce();
@@ -3012,7 +2430,6 @@ export async function sendMessage({
               schedulePostResultKill();
             }
           } else {
-            pollStoredThinking(res.conversation_id || currentSessionId, emittedAgentText, true);
             // res.response is model prose, never an error cause — log it for
             // diagnosis but keep it out of formatGeminiError / the classifier.
             if (res.response) {
@@ -3021,6 +2438,7 @@ export async function sendMessage({
             failureEmitted = true;
             const rawError = res.error || `Turn failed with status: ${res.status}`;
             const formatted = formatGeminiError(rawError);
+            turnError = formatted;
             emitSendError(formatted, 'gemini');
             emitStreamEndOnce();
             console.log(JSON.stringify({
@@ -3038,16 +2456,23 @@ export async function sendMessage({
   } catch (err) {
     // A throw after a result (or after a failure) is late — the terminal
     // branch already went out on the wire and must not be overridden.
+    if (signal?.aborted) {
+      return { outcome: 'cancelled', sessionId: successSessionId || undefined };
+    }
     if (hadResult || failureEmitted) {
       console.error('[gemini] late failure after terminal event (ignored):', err?.message || err);
     } else {
       emitFailure(err?.message || String(err), { status: 'PRE_SPAWN_ERROR' });
     }
   } finally {
+    signal?.removeEventListener('abort', stopPrint);
     clearIdleReapTimer();
     clearPostResultKillTimer();
     stopThinkingPoll();
     emitStreamEndOnce();
     await cleanupMaterializedImagePaths(imagePaths);
   }
+  if (signal?.aborted) return { outcome: 'cancelled', sessionId: successSessionId || undefined };
+  if (failureEmitted) return { outcome: 'error', error: turnError };
+  return { outcome: 'completed', sessionId: successSessionId };
 }

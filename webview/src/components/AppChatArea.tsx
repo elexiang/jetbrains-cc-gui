@@ -30,7 +30,7 @@ interface AppChatAreaProps extends ChatScreenProps, HistoryCallbacks {
  * consumed from contexts directly (same convention as ChatScreen).
  */
 export const AppChatArea = (props: AppChatAreaProps) => {
-  const { currentView } = useUIState();
+  const { currentView, setCurrentView } = useUIState();
   const { historyData, currentSessionId } = useSession();
   const { loading, streamingActive } = useMessages();
   const {
@@ -70,6 +70,7 @@ export const AppChatArea = (props: AppChatAreaProps) => {
       </div>
       {currentView === 'history' && (
         <HistoryView
+          onBack={() => setCurrentView('chat')}
           historyData={historyData}
           currentProvider={props.currentProvider}
           currentSessionId={currentSessionId}

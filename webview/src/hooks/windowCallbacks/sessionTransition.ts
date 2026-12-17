@@ -7,9 +7,12 @@
  */
 
 import type { MutableRefObject } from 'react';
+import type { ReplaySnapshotState } from '../useStreamingMessages';
 import type { StartupHistoryLoadState } from '../../types/startupHistory';
 import { forceWebviewRepaint } from '../../utils/forceWebviewRepaint';
 import { resetClaudeBackgroundTasks } from '../../utils/claudeBackgroundTasks';
+import { clearPendingStreamStart } from '../../utils/streamLifecycle';
+import { setClaudeFollowUpSession } from '../useClaudeFollowUpActivity';
 import { finishSessionTransition, isCurrentSessionTransitionCallback, isSessionTransitionPreparing } from '../../utils/sessionTransitionState';
 
 export interface ResetTransientUiStateOptions {
@@ -22,11 +25,11 @@ export interface ResetTransientUiStateOptions {
 
   // Streaming refs
   isStreamingRef: MutableRefObject<boolean>;
-  useBackendStreamingRenderRef: MutableRefObject<boolean>;
   streamingMessageIndexRef: MutableRefObject<number>;
   streamingContentRef: MutableRefObject<string>;
   streamingThinkingRef: MutableRefObject<string>;
   clearStreamingBlockResets?: () => void;
+  replaySnapshotStateRef?: MutableRefObject<ReplaySnapshotState>;
   autoExpandedThinkingKeysRef: MutableRefObject<Set<string>>;
   contentUpdateTimeoutRef: MutableRefObject<number | null>;
   thinkingUpdateTimeoutRef: MutableRefObject<number | null>;
@@ -47,6 +50,20 @@ export interface ResetTransientUiStateOptions {
    * session swap, so its state never belongs to the session that follows.
    */
   setStartupHistoryLoadState?: (state: StartupHistoryLoadState | null) => void;
+
+  /**
+   * Releases steer attempts (timers and recovery copies) of the session being
+   * left. Only the accepted transition path reaches this reset, so a failed
+   * swap keeps its attempts for the session that is still on screen.
+   */
+  resetSteerState?: () => void;
+
+  /**
+   * Clear the live steer capability on session/provider switch. A `steer:true`
+   * from the previous session must not render a button in the new one before
+   * the daemon has advertised support for it.
+   */
+  resetSteerCapabilities?: () => void;
 }
 
 /**
@@ -57,6 +74,7 @@ export interface ResetTransientUiStateOptions {
 export const buildResetTransientUiState = (opts: ResetTransientUiStateOptions) => {
   return () => {
     resetClaudeBackgroundTasks();
+    setClaudeFollowUpSession(null);
     opts.clearToasts();
     opts.setStatus('');
     opts.setLoading(false);
@@ -69,12 +87,21 @@ export const buildResetTransientUiState = (opts: ResetTransientUiStateOptions) =
       opts.clearQueuedMessages();
     }
     opts.setStartupHistoryLoadState?.(null);
+    // Steer attempts belong to the session being left: their timers must not
+    // fire into the next one, and a late receipt must not settle its rows.
+    // A failed swap never reaches this reset, so its attempts stay intact.
+    opts.resetSteerState?.();
+    // Capabilities belong to the session/provider that advertised them: a
+    // stale `steer:true` would render a button that the new session rejects.
+    opts.resetSteerCapabilities?.();
+    // The old send's loading immunity and resync timer end with its transcript.
+    clearPendingStreamStart();
     opts.isStreamingRef.current = false;
-    opts.useBackendStreamingRenderRef.current = false;
     opts.streamingMessageIndexRef.current = -1;
     opts.streamingContentRef.current = '';
     opts.streamingThinkingRef.current = '';
     opts.clearStreamingBlockResets?.();
+    if (opts.replaySnapshotStateRef) opts.replaySnapshotStateRef.current = null;
     opts.autoExpandedThinkingKeysRef.current.clear();
     // Reset active turn ID to prevent stale streaming assistant recovery.
     // NOTE: turnIdCounterRef is intentionally NOT reset — it must stay monotonically

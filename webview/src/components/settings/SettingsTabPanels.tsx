@@ -84,6 +84,7 @@ export const PermissionsPanel = ({ currentProvider, basicActions }: SettingsTabP
       codexSandboxSource={basicActions.codexSandboxSource}
       codexSandboxDesired={basicActions.codexSandboxDesired}
       codexSandboxEffective={basicActions.codexSandboxEffective}
+      codexSuggestModeEnforced={basicActions.codexSuggestModeEnforced}
       codexSandboxConflict={basicActions.codexSandboxConflict}
       onCodexSandboxModeChange={basicActions.handleCodexSandboxModeChange}
     />
@@ -145,20 +146,19 @@ export const HooksPanel = ({ hooksManagement }: SettingsTabPanelProps) => (
   <HooksSettingsSection management={hooksManagement} />
 );
 
-export const PetPanel = ({ addToast }: SettingsTabPanelProps) => (
-  <PetSettingsSection addToast={addToast} />
-);
-
-export const OtherPanel = ({ basicActions }: SettingsTabPanelProps) => (
-  <OtherSettingsSection
-    historyCompletionEnabled={basicActions.historyCompletionEnabled}
-    onHistoryCompletionEnabledChange={(enabled) => {
-      basicActions.setHistoryCompletionEnabled(enabled);
-      localStorage.setItem('historyCompletionEnabled', enabled.toString());
-      // Dispatch custom event for same-tab sync (localStorage 'storage' event only fires for cross-tab)
-      window.dispatchEvent(new CustomEvent('historyCompletionChanged', { detail: { enabled } }));
-    }}
-  />
+export const OtherPanel = ({ basicActions, addToast }: SettingsTabPanelProps) => (
+  <>
+    <OtherSettingsSection
+      historyCompletionEnabled={basicActions.historyCompletionEnabled}
+      onHistoryCompletionEnabledChange={(enabled) => {
+        basicActions.setHistoryCompletionEnabled(enabled);
+        localStorage.setItem('historyCompletionEnabled', enabled.toString());
+        // Dispatch custom event for same-tab sync (localStorage 'storage' event only fires for cross-tab)
+        window.dispatchEvent(new CustomEvent('historyCompletionChanged', { detail: { enabled } }));
+      }}
+    />
+    <PetSettingsSection addToast={addToast} />
+  </>
 );
 
 export const CommunityPanel = ({ addToast }: SettingsTabPanelProps) => (

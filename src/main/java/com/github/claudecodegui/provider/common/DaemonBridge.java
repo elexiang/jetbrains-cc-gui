@@ -15,6 +15,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.*;
@@ -41,6 +42,7 @@ public class DaemonBridge {
 
     private static final Logger LOG = Logger.getInstance(DaemonBridge.class);
     private static final String DAEMON_SCRIPT = "daemon.js";
+    private static final String CLAUDE_FOLLOW_UP_ACTIVITY = "claude_follow_up_activity";
     private static final long DAEMON_START_TIMEOUT_MS = 30_000;
     private static final long HEARTBEAT_INTERVAL_MS = 15_000;
     private static final long HEARTBEAT_TIMEOUT_MS = 45_000; // 3 missed heartbeats = dead
@@ -395,6 +397,15 @@ public class DaemonBridge {
      * Stop the daemon process gracefully.
      */
     public void stop() {
+        stop(false);
+    }
+
+    /** Let the daemon close its managed CLI processes before forcing it to exit. */
+    public void stopGracefully() {
+        stop(true);
+    }
+
+    private void stop(boolean awaitShutdown) {
         LOG.info("[DaemonBridge] Stopping daemon...");
         DaemonGenerationContext context;
         synchronized (startLock) {
@@ -413,6 +424,10 @@ public class DaemonBridge {
         }
         if (context == null) {
             return;
+        }
+
+        synchronized (context) {
+            this.releaseClaudeFollowUps(context);
         }
 
         // Cancel all pending requests
@@ -434,6 +449,14 @@ public class DaemonBridge {
             LOG.debug("[DaemonBridge] Error sending shutdown command: " + e.getMessage());
         }
 
+        if (awaitShutdown && context.process.isAlive()) {
+            try {
+                context.process.waitFor(4, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+
         // Close stdin (triggers daemon shutdown if command wasn't received)
         try {
             context.stdin.close();
@@ -443,6 +466,9 @@ public class DaemonBridge {
 
         // Kill process if still alive and wait for termination
         if (context.process.isAlive()) {
+            if (awaitShutdown) {
+                context.process.descendants().forEach(ProcessHandle::destroyForcibly);
+            }
             context.process.destroyForcibly();
             try {
                 context.process.waitFor(3, TimeUnit.SECONDS);
@@ -580,11 +606,45 @@ public class DaemonBridge {
             JsonObject params,
             DaemonOutputCallback callback
     ) {
+        return sendCommand(method, params, callback, true);
+    }
+
+    /**
+     * Send a command only to the daemon that is already running.
+     *
+     * <p>{@link #sendCommand} starts a daemon when none is alive, which blocks
+     * the caller. A caller that must not spawn one — a best-effort probe, or a
+     * command whose only meaning is against a live runtime — uses this instead
+     * and treats a failed future as "no live daemon".
+     *
+     * @param method   Command method (e.g., "claude.getCapabilities")
+     * @param params   Command parameters (JSON object)
+     * @param callback Callback for processing output lines
+     * @return future that fails when no daemon is already running
+     */
+    public CompletableFuture<Boolean> sendCommandToRunning(
+            String method,
+            JsonObject params,
+            DaemonOutputCallback callback
+    ) {
+        return sendCommand(method, params, callback, false);
+    }
+
+    private CompletableFuture<Boolean> sendCommand(
+            String method,
+            JsonObject params,
+            DaemonOutputCallback callback,
+            boolean startIfMissing
+    ) {
         // The idle handshake may retire a generation between ensureRunning()
         // and registration. No command has been written in that case, so it is
         // safe to start the next generation and register once more.
         for (int attempt = 0; attempt < 2; attempt++) {
-            if (!ensureRunning()) {
+            if (startIfMissing) {
+                if (!ensureRunning()) {
+                    return failedCommand(new IOException("Daemon not running"));
+                }
+            } else if (!isAlive()) {
                 return failedCommand(new IOException("Daemon not running"));
             }
             DaemonGenerationContext context = daemonContext;
@@ -1000,25 +1060,25 @@ public class DaemonBridge {
             }
 
             case "inter_turn_message": {
-                // Assistant body produced by a background follow-up turn (a
-                // completed run_in_background task whose notification triggered
-                // a CLI turn outside any active user turn). Emitted by the
-                // ai-bridge perpetual reader's inter-turn branch because these
-                // bodies cannot ride the [MESSAGE] stream (no active turn) and
-                // the session_updated reload that also recovers them from JSONL
-                // is best-effort (DeferredReload stream-end races). Dispatched
-                // to listeners exactly like task_event so ClaudeChatWindow can
-                // forward it to the frontend.
-                String interTurnSessionId = obj.has("sessionId") && obj.get("sessionId").isJsonPrimitive()
-                        ? obj.get("sessionId").getAsString() : "?";
-                LOG.debug("[DaemonBridge] inter_turn_message received: sessionId=" + interTurnSessionId);
-                for (DaemonEventListener listener : eventListeners) {
-                    try {
-                        listener.onDaemonEvent(event, obj);
-                    } catch (Exception ex) {
-                        LOG.warn("[DaemonBridge] Listener threw while handling " + event, ex);
-                    }
+                this.dispatchDaemonEvent(event, obj);
+                break;
+            }
+
+            case CLAUDE_FOLLOW_UP_ACTIVITY: {
+                JsonElement sessionId = obj.get("sessionId");
+                JsonElement epoch = obj.get("runtimeSessionEpoch");
+                JsonElement active = obj.get("active");
+                if (sessionId == null || !sessionId.isJsonPrimitive() || !sessionId.getAsJsonPrimitive().isString()
+                        || epoch == null || !epoch.isJsonPrimitive() || !epoch.getAsJsonPrimitive().isString()
+                        || active == null || !active.isJsonPrimitive() || !active.getAsJsonPrimitive().isBoolean()) {
+                    break;
                 }
+                if (active.getAsBoolean()) {
+                    context.claudeFollowUps.put(epoch.getAsString(), sessionId.getAsString());
+                } else {
+                    context.claudeFollowUps.remove(epoch.getAsString(), sessionId.getAsString());
+                }
+                this.dispatchDaemonEvent(event, obj);
                 break;
             }
 
@@ -1038,9 +1098,104 @@ public class DaemonBridge {
                 break;
             }
 
+            case "steer_result": {
+                // Authoritative steer receipt emitted out-of-band by steer-service
+                // through emitDaemonEvent (never on a request stream). Normalize the
+                // envelope here so listeners see one shape, then dispatch exactly
+                // like task_event: ClaudeChatWindow decides which session it
+                // belongs to, and a malformed receipt is dropped rather than
+                // forwarded as a half-filled object.
+                String steerId = primitiveString(obj, "steerId");
+                String status = primitiveString(obj, "status");
+                String sessionId = primitiveString(obj, "sessionId");
+                if (steerId == null || steerId.isEmpty() || status == null || status.isEmpty()) {
+                    LOG.warn("[DaemonBridge] steer_result missing steerId or status, skipping");
+                    break;
+                }
+                JsonObject receipt = new JsonObject();
+                receipt.addProperty("steerId", steerId);
+                receipt.addProperty("status", status);
+                if (sessionId != null) {
+                    receipt.addProperty("sessionId", sessionId);
+                }
+                copyPrimitiveString(obj, receipt, "runtimeSessionEpoch");
+                copyPrimitiveString(obj, receipt, "steerUuid");
+                copyPrimitiveString(obj, receipt, "rowUuid");
+                copyPrimitiveString(obj, receipt, "reason");
+                if (obj.has("atResult") && obj.get("atResult").isJsonPrimitive()
+                        && obj.get("atResult").getAsJsonPrimitive().isBoolean()) {
+                    receipt.addProperty("atResult", obj.get("atResult").getAsBoolean());
+                }
+                LOG.debug("[DaemonBridge] steer_result received: steerId=" + steerId + ", status=" + status);
+                this.dispatchDaemonEvent(event, receipt);
+                break;
+            }
+
             default:
                 LOG.debug("[DaemonBridge] Unhandled daemon event: " + event);
         }
+    }
+
+    private static String primitiveString(JsonObject obj, String name) {
+        if (obj == null || !obj.has(name) || !obj.get(name).isJsonPrimitive()
+                || !obj.get(name).getAsJsonPrimitive().isString()) {
+            return null;
+        }
+        return obj.get(name).getAsString();
+    }
+
+    private static void copyPrimitiveString(JsonObject source, JsonObject target, String name) {
+        String value = primitiveString(source, name);
+        if (value != null) {
+            target.addProperty(name, value);
+        }
+    }
+
+    /**
+     * Dispatch a locally generated process-level event (e.g. a steer reply
+     * arriving after the request's 10 s timeout) through the same listener
+     * path as a daemon line, so the host treats it exactly like a live one.
+     */
+    public void dispatchSyntheticDaemonEvent(String event, JsonObject payload) {
+        this.dispatchDaemonEvent(event, payload);
+    }
+
+    private void dispatchDaemonEvent(String event, JsonObject payload) {
+        for (DaemonEventListener listener : this.eventListeners) {
+            try {
+                listener.onDaemonEvent(event, payload);
+            } catch (Exception ex) {
+                LOG.warn("[DaemonBridge] Listener threw while handling " + event, ex);
+            }
+        }
+    }
+
+    /** Enqueue the current Claude activity under the same ordering as live daemon events. */
+    public void replayClaudeFollowUpActivity(String sessionId, String runtimeSessionEpoch, Consumer<Boolean> enqueue) {
+        DaemonGenerationContext context = this.daemonContext;
+        if (context == null) {
+            enqueue.accept(false);
+            return;
+        }
+        synchronized (context) {
+            enqueue.accept(this.isCurrentDaemon(context) && context.isActive()
+                    && sessionId.equals(context.claudeFollowUps.get(runtimeSessionEpoch)));
+        }
+    }
+
+    // Called under the generation monitor after it stops accepting output. An
+    // abrupt shutdown cannot send the native result/disposal event to unlock input.
+    private void releaseClaudeFollowUps(DaemonGenerationContext context) {
+        for (var followUp : context.claudeFollowUps.entrySet()) {
+            JsonObject payload = new JsonObject();
+            payload.addProperty("type", "daemon");
+            payload.addProperty("event", CLAUDE_FOLLOW_UP_ACTIVITY);
+            payload.addProperty("sessionId", followUp.getValue());
+            payload.addProperty("runtimeSessionEpoch", followUp.getKey());
+            payload.addProperty("active", false);
+            this.dispatchDaemonEvent(CLAUDE_FOLLOW_UP_ACTIVITY, payload);
+        }
+        context.claudeFollowUps.clear();
     }
 
     private void handleIdleShutdownRequest(DaemonGenerationContext context, long token) {
@@ -1060,6 +1215,9 @@ public class DaemonBridge {
                     restartAttempts.set(0);
                     approved = true;
                 }
+            }
+            if (approved) {
+                this.releaseClaudeFollowUps(context);
             }
         }
 
@@ -1114,6 +1272,7 @@ public class DaemonBridge {
                 claimedStopEpoch = stopEpoch;
                 context.claimDeath();
             }
+            this.releaseClaudeFollowUps(context);
             failedHandlers = context.drainRequests();
         }
 
@@ -1498,6 +1657,8 @@ public class DaemonBridge {
         private final AtomicInteger activeRequestCount = new AtomicInteger(0);
         private final ConcurrentHashMap<String, PendingRequest> pendingRequests =
                 new ConcurrentHashMap<>();
+        // Guarded by the generation monitor for ordered live delivery and replay.
+        private final Map<String, String> claudeFollowUps = new HashMap<>();
         private final Deque<String> recentStderrLines = new ArrayDeque<>();
         private final HeartbeatTimestamps heartbeatTimestamps;
         private volatile DaemonGenerationState state = DaemonGenerationState.ACTIVE;

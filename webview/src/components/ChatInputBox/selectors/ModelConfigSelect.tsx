@@ -21,6 +21,7 @@ import { ModelConfigDropdown } from './ModelConfigDropdown';
 import { ModelConfigTrigger } from './ModelConfigTrigger';
 import { useModelConfigSubmenu } from './useModelConfigSubmenu';
 import { useCurrentModel, useModelConfigRows, useModelConfigSummary } from './useModelConfigSummary';
+import { useModelConfigToggles } from '../../../contexts/ModelConfigTogglesContext';
 
 export {
   SUBMENU_HOVER_DELAY_MS,
@@ -38,6 +39,8 @@ interface ModelConfigSelectProps {
   reasoningCapabilitiesUnconfirmed?: boolean;
   error?: string | null;
   onRetry?: () => void;
+  /** Called each time the popover opens, e.g. to refresh a live catalog. */
+  onOpen?: () => void;
   onAddModel?: () => void;
   longContextEnabled?: boolean;
   onLongContextChange?: (enabled: boolean) => void;
@@ -51,6 +54,8 @@ interface ModelConfigSelectProps {
   onCodexContextWindowRefresh?: () => void;
   claudeUltracode?: boolean;
   onClaudeUltracodeChange?: (enabled: boolean) => void;
+  geminiSandbox?: boolean;
+  onGeminiSandboxChange?: (enabled: boolean) => void;
   codexFastMode?: CodexFastMode;
   onCodexFastModeChange?: (mode: CodexFastMode) => void;
   dshPreset?: string;
@@ -74,6 +79,7 @@ export const ModelConfigSelect = ({
   reasoningCapabilitiesUnconfirmed = false,
   error = null,
   onRetry,
+  onOpen,
   onAddModel,
   longContextEnabled = true,
   onLongContextChange,
@@ -87,6 +93,8 @@ export const ModelConfigSelect = ({
   onCodexContextWindowRefresh,
   claudeUltracode = false,
   onClaudeUltracodeChange,
+  geminiSandbox,
+  onGeminiSandboxChange,
   codexFastMode = 'normal',
   onCodexFastModeChange,
   dshPreset = '',
@@ -138,7 +146,11 @@ export const ModelConfigSelect = ({
   );
 
   const modelMapping = readClaudeModelMapping();
+  const togglesCtx = useModelConfigToggles();
+  const effectiveGeminiSandbox = geminiSandbox ?? togglesCtx.geminiSandbox ?? false;
+  const effectiveOnGeminiSandboxChange = onGeminiSandboxChange ?? togglesCtx.onGeminiSandboxChange;
   const showUltracode = currentProvider === 'claude' && !!onClaudeUltracodeChange;
+  const showGeminiSandbox = currentProvider === 'gemini' && !!effectiveOnGeminiSandboxChange;
   const {
     show1MContext,
     showContextRow,
@@ -174,6 +186,7 @@ export const ModelConfigSelect = ({
     longContextEnabled,
     codexFastMode,
     claudeUltracode,
+    geminiSandbox: effectiveGeminiSandbox,
     dshPreset,
     ompApprovalMode,
     show1MContext,
@@ -182,6 +195,7 @@ export const ModelConfigSelect = ({
     showPreset,
     showApproval,
     showUltracode,
+    showGeminiSandbox,
     currentLevel,
   });
 
@@ -202,8 +216,9 @@ export const ModelConfigSelect = ({
     resetSubmenu();
     if (nextOpen) {
       mainRecalculate();
+      onOpen?.();
     }
-  }, [resetSubmenu, isOpen, mainRecalculate]);
+  }, [resetSubmenu, isOpen, mainRecalculate, onOpen]);
 
   const closeMenuOnOutsideClick = useEffectEvent(closeMenu);
 
@@ -237,7 +252,7 @@ export const ModelConfigSelect = ({
       window.addEventListener('resize', mainRecalculate);
       return () => window.removeEventListener('resize', mainRecalculate);
     }
-  }, [isOpen, mainRecalculate, showEffortRow, showSpeed, showPreset, showApproval, showContextRow, showUltracode, showCodexContext]);
+  }, [isOpen, mainRecalculate, showEffortRow, showSpeed, showPreset, showApproval, showContextRow, showUltracode, showGeminiSandbox, showCodexContext]);
 
   return (
     <div style={WRAPPER_STYLE}>
@@ -268,10 +283,13 @@ export const ModelConfigSelect = ({
           onAddModel={onAddModel}
           longContextEnabled={longContextEnabled}
           onLongContextChange={onLongContextChange}
-          showDivider={showDivider || showUltracode || showCodexContext}
+          showDivider={showDivider || showUltracode || showGeminiSandbox || showCodexContext}
           showUltracode={showUltracode}
           claudeUltracode={claudeUltracode}
           onClaudeUltracodeChange={onClaudeUltracodeChange}
+          showGeminiSandbox={showGeminiSandbox}
+          geminiSandbox={effectiveGeminiSandbox}
+          onGeminiSandboxChange={effectiveOnGeminiSandboxChange}
           showContextRow={showContextRow}
           contextSupported={contextSupported}
           showSpeed={showSpeed}
